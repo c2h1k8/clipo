@@ -13,7 +13,7 @@ name: build
 #     （ラベルがなくても、手でバージョン（tauri.conf.json）を上げてあればそのバージョンでリリースする）
 #   - check はコンパイル確認が PR で済んでいるので、main のキャッシュがない・古いとき
 #     （依存や Rust を変えたとき）だけコンパイルして main に保存する（PR は main のキャッシュしか使えないため）
-# - 毎週月曜（schedule）: 7 日使われないキャッシュは GitHub に消されるので、check とリリース用の
+# - 毎週月曜・木曜（schedule）: 7 日使われないキャッシュは GitHub に消されるので、check とリリース用の
 #   キャッシュを読み込んで消えないようにする（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
 # - 手動（workflow_dispatch）: コンパイル確認だけ
 # ドキュメントだけの変更ではどれも動かない
@@ -33,7 +33,8 @@ on:
       - ".gitignore"
       - ".vscode/**"
   schedule:
-    - cron: "0 0 * * 1" # 月曜 9:00（日本時間）
+    # 週 1 回だとちょうど 7 日おきになり、定期実行が遅れると消される前に間に合わないことがあるので週 2 回
+    - cron: "0 0 * * 1,4" # 月曜・木曜 9:00（日本時間）
   workflow_dispatch:
 
 permissions:
@@ -157,7 +158,9 @@ jobs:
           }
           case "${{ github.event_name }}" in
             pull_request)
-              if [ "${{ github.event.pull_request.draft }}" = true ]; then
+              # 下書きかどうかはイベントの中身ではなく、いまの PR から読む。下書きで作ってすぐ Ready にすると
+              # 2 つの実行が同時に始まり、後から来た「作成（下書き）」の方が「Ready」の方を取り消すことがあるため
+              if [ "$(gh api "repos/$repo/pulls/${{ github.event.pull_request.number }}" --jq .draft)" = true ]; then
                 echo "下書きの PR なので何もしません"
               else
                 files=$(gh api --paginate "repos/$repo/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
