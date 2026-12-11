@@ -146,12 +146,13 @@ jobs:
               if [ "$n" -ge "$2" ]; then echo "$c"; return; fi
             done
           }
-          # <ファイルの正規表現> に当たる変更が、最後に <ジョブ> が成功したコミットの後にあるか（なければ確認済み）
+          # <ファイルの正規表現> に当たる変更が、最後に <ジョブ名の正規表現> が成功したコミットの後にあるか（なければ確認済み）
+          # 引数: <ファイルの正規表現> <ジョブ名の正規表現> <ジョブの数> <表示名>
           changed_since_passed() {
             base=$(last_passed "$2" "$3")
             [ -n "$base" ] || return 0
             since=$(gh api "repos/$repo/compare/$base...${{ github.event.pull_request.head.sha }}" --jq '.files[].filename')
-            echo "$(echo "$2" | tr -d '^$(\\' | xargs): ${base:0:7} で成功済み。その後に変わったファイル: $(echo "$since" | tr '\n' ' ')"
+            echo "$4: ${base:0:7} で成功済み。その後に変わったファイル: $(echo "$since" | tr '\n' ' ')"
             echo "$since" | grep -qE "$1"
           }
           case "${{ github.event_name }}" in
@@ -163,10 +164,10 @@ jobs:
                 echo "$files"
                 # PR 全体で対象のファイルが変わっていても、最後に成功した後にドキュメントしか変えていなければ飛ばす
                 if echo "$files" | grep -qE "$app_files"; then
-                  if changed_since_passed "$app_files" '^check \(' 2; then check=full; else echo "コンパイル確認は済んでいます"; fi
+                  if changed_since_passed "$app_files" '^check [(]' 2 check; then check=full; else echo "コンパイル確認は済んでいます"; fi
                 fi
                 if echo "$files" | grep -q '^\.github/'; then
-                  if changed_since_passed '^\.github/' '^lint$' 1; then lint=true; else echo "actionlint は済んでいます"; fi
+                  if changed_since_passed '^\.github/' '^lint$' 1 lint; then lint=true; else echo "actionlint は済んでいます"; fi
                 fi
               fi
               ;;
