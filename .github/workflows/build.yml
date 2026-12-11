@@ -122,9 +122,11 @@ jobs:
               echo "リリースしません"
             fi
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "release=$release"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Decide which jobs to run
         id: plan
@@ -148,9 +150,11 @@ jobs:
             workflow_dispatch) check=full ;;
           esac
           echo "check=$check lint=$lint touch=$touch"
-          echo "check=$check" >> "$GITHUB_OUTPUT"
-          echo "lint=$lint" >> "$GITHUB_OUTPUT"
-          echo "touch=$touch" >> "$GITHUB_OUTPUT"
+          {
+            echo "check=$check"
+            echo "lint=$lint"
+            echo "touch=$touch"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create draft release (and tag)
         id: draft
@@ -176,7 +180,7 @@ jobs:
           EOF
           # 作成直後は一覧 API に出てこないことがあるので、タグ名で直接引いて再試行する
           find_id() {
-            for n in 1 2 3 4 5 6; do
+            for _ in 1 2 3 4 5 6; do
               id=$(gh release view "v$VERSION" --json databaseId -q .databaseId 2>/dev/null || true)
               [ -n "$id" ] && { echo "$id"; return; }
               sleep 5
@@ -489,6 +493,8 @@ jobs:
           security unlock-keychain -p "$kp" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" > /dev/null
+          # 既存のキーチェーンを 1 つずつの引数として渡すため、わざとクォートしない
+          # shellcheck disable=SC2046
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
           security find-identity -p codesigning "$kc"
