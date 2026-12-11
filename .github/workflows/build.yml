@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # 最新のタグを調べるため
+          fetch-depth: 0 # 前回の実行で積んだ Release コミットを探すため
 
       - name: Decide version / whether to release
         id: v
@@ -57,41 +57,52 @@ jobs:
           sha="${{ github.sha }}"
           release=false
           version=$(jq -r .version src-tauri/tauri.conf.json)
+          tag_exists() { gh api "repos/${{ github.repository }}/git/ref/tags/v$1" >/dev/null 2>&1; }
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            # マージした PR のラベルからバージョンの上げ方を決める（大きい方を優先）
-            labels=$(gh api "repos/${{ github.repository }}/commits/$sha/pulls" --jq '.[].labels[].name' || true)
-            kind=""
-            for k in patch minor major; do
-              echo "$labels" | grep -qx "release:$k" && kind=$k
-            done
-            if [ -n "$kind" ]; then
-              # 最新のタグを基準にする（同じ実行をやり直しても二重に上がらない）
-              latest=$(git tag -l 'v*' --sort=-v:refname | head -n1)
-              IFS=. read -r ma mi pa <<< "${latest#v}"
-              case $kind in
-                major) version="$((ma + 1)).0.0" ;;
-                minor) version="$ma.$((mi + 1)).0" ;;
-                patch) version="$ma.$mi.$((pa + 1))" ;;
-              esac
-              echo "ラベル release:$kind → $latest から v$version に上げます"
-              if [ "$(git log -1 --format=%s origin/main)" = "Release v$version" ]; then
-                # 前回の実行でバージョンを上げるコミットは積めている
-                sha=$(git rev-parse origin/main)
-              elif ! gh api "repos/${{ github.repository }}/git/ref/tags/v$version" >/dev/null 2>&1; then
-                node scripts/bump.mjs "$version"
-                git config user.name "github-actions[bot]"
-                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                git commit -qam "Release v$version"
-                # GITHUB_TOKEN での push はワークフローを起動しないので、このままこの実行でリリースする
-                git push origin HEAD:main
-                sha=$(git rev-parse HEAD)
+            if ! tag_exists "$version"; then
+              # 手でバージョンを上げてあれば、ラベルに関係なくそのバージョンでリリースする
+              release=true
+            else
+              # マージした PR のラベルからバージョンの上げ方を決める（大きい方を優先）
+              labels=$(gh api "repos/${{ github.repository }}/commits/$sha/pulls" --jq '.[].labels[].name' || true)
+              kind=""
+              for k in patch minor major; do
+                echo "$labels" | grep -qx "release:$k" && kind=$k
+              done
+              if [ -n "$kind" ]; then
+                # マージした時点のバージョンを基準にする（やり直しても同じバージョンになる）
+                IFS=. read -r ma mi pa <<< "$version"
+                case $kind in
+                  major) next="$((ma + 1)).0.0" ;;
+                  minor) next="$ma.$((mi + 1)).0" ;;
+                  patch) next="$ma.$mi.$((pa + 1))" ;;
+                esac
+                echo "ラベル release:$kind → v$version から v$next に上げます"
+                version=$next
+                if tag_exists "$version"; then
+                  echo "このマージは v$version としてリリース済みです"
+                else
+                  release=true
+                  done_sha=$(git log origin/main --format=%H -n1 --grep="^Release v$version\$")
+                  if [ -n "$done_sha" ]; then
+                    # 前回の実行でバージョンを上げるコミットは積めている
+                    sha=$done_sha
+                  else
+                    node scripts/bump.mjs "$version"
+                    git config user.name "github-actions[bot]"
+                    git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                    git commit -qam "Release v$version"
+                    # GITHUB_TOKEN での push はワークフローを起動しないので、このままこの実行でリリースする
+                    git push origin HEAD:main
+                    sha=$(git rev-parse HEAD)
+                  fi
+                fi
               fi
             fi
-            if gh api "repos/${{ github.repository }}/git/ref/tags/v$version" >/dev/null 2>&1; then
-              echo "v$version は既にあるのでリリースしません"
-            else
-              release=true
+            if [ "$release" = true ]; then
               echo "v$version を新しくリリースします ($sha)"
+            else
+              echo "リリースしません"
             fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
