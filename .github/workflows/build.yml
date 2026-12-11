@@ -158,7 +158,9 @@ jobs:
           }
           case "${{ github.event_name }}" in
             pull_request)
-              if [ "${{ github.event.pull_request.draft }}" = true ]; then
+              # 下書きかどうかはイベントの中身ではなく、いまの PR から読む。下書きで作ってすぐ Ready にすると
+              # 2 つの実行が同時に始まり、後から来た「作成（下書き）」の方が「Ready」の方を取り消すことがあるため
+              if [ "$(gh api "repos/$repo/pulls/${{ github.event.pull_request.number }}" --jq .draft)" = true ]; then
                 echo "下書きの PR なので何もしません"
               else
                 files=$(gh api --paginate "repos/$repo/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
