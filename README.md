@@ -57,6 +57,15 @@ npm run tauri dev     # 開発モードで起動
 npm run tauri build   # 配布用にビルド
 ```
 
+### PR とチェック
+
+変更は必ず PR からマージします（main に直接コミットしない）。
+
+- PR は**下書き（Draft）で作る**と、作業中のコミットではチェック（Mac / Windows のコンパイル確認）が走りません
+- 「Ready for review」にした時点でチェックが走り、その後のコミットでも走ります（同じ PR の古い実行は自動で取り消し）
+- チェックはアプリのコード（`src/` `src-tauri/` `static/` `package*.json` 設定ファイル）かワークフローを変えたときだけ。
+  `.github/` を変えたときは actionlint も走ります
+
 ### リリースの手順
 
 PR に次のラベルを付けて main にマージすると、GitHub Actions が最新のタグから次のバージョンを決め、
