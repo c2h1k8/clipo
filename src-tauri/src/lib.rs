@@ -1480,7 +1480,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // 2 つ目を起動したら、そちらはすぐ終わり、動いている方の設定画面を出す（多重起動の防止）。
+    // ほかのプラグインより先に登録する必要がある。開発版（tauri dev）はインストール版と同じ ID なので、
+    // 並べて動かせるようにリリースビルドだけにかける
+    #[cfg(not(debug_assertions))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        open_settings_window(app);
+    }));
+    builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
