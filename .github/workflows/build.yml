@@ -1,12 +1,22 @@
 name: build
 
-# - PR: Mac と Windows でコンパイルが通るかだけ確認（速い。配布用ビルドはしない）
-# - main への push（PR のマージ）で、その PR に release:patch / release:minor / release:major の
-#   ラベルが付いていたら: CI が最新のタグから次のバージョンを決め、バージョンを上げるコミットを main に積み、
-#   タグ v<version> を打って下書き Release を作り、両 OS の配布用ビルドを添付してから公開する
-#   （ラベルがなくても、手でバージョン（tauri.conf.json）を上げてあればそのバージョンでリリースする）
-# - それ以外の main への push はコンパイル確認だけ（キャッシュを main に残すため）
-# ドキュメントだけの変更ではビルドしない（バージョンを上げる変更は package.json 等を含むので必ず動く）
+# 何を動かすかは prepare が決める（無駄なランナーを起動しない）
+# - PR（下書きは除く）
+#   - アプリのコード（src/ src-tauri/ static/ package*.json 設定ファイル）かこのファイルが変わったとき:
+#     Mac と Windows でコンパイル確認（check）。キャッシュは main のものを読むだけ
+#   - .github/ が変わったとき: actionlint でワークフローの書き方を確認（lint）
+#   - どちらも、最後に成功したコミットの後にドキュメントなどしか変えていなければ飛ばす
+# - main への push（PR のマージ）
+#   - その PR に release:patch / release:minor / release:major のラベルが付いていたら: CI がマージ時点の
+#     バージョンから次のバージョンを決め、バージョンを上げるコミットを main に積み、タグ v<version> を打って
+#     下書き Release を作り、両 OS の配布用ビルドを添付してから公開する
+#     （ラベルがなくても、手でバージョン（tauri.conf.json）を上げてあればそのバージョンでリリースする）
+#   - check はコンパイル確認が PR で済んでいるので、main のキャッシュがない・古いとき
+#     （依存や Rust を変えたとき）だけコンパイルして main に保存する（PR は main のキャッシュしか使えないため）
+# - 毎週月曜（schedule）: 7 日使われないキャッシュは GitHub に消されるので、check とリリース用の
+#   キャッシュを読み込んで消えないようにする（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
+# - 手動（workflow_dispatch）: コンパイル確認だけ
+# ドキュメントだけの変更ではどれも動かない
 on:
   push:
     branches: [main]
@@ -16,15 +26,20 @@ on:
       - ".gitignore"
       - ".vscode/**"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - "**.md"
       - "LICENSE"
       - ".gitignore"
       - ".vscode/**"
+  schedule:
+    - cron: "0 0 * * 1" # 月曜 9:00（日本時間）
   workflow_dispatch:
 
 permissions:
   contents: write # タグと Release の作成に必要
+  pull-requests: read # マージした PR のラベルと、PR で変わったファイルを調べる
+  checks: read # PR の前のコミットでチェックが成功しているかを調べる
 
 env:
   # Rust のバージョンを固定する。stable のままだと新しい Rust が出るたびに
@@ -44,10 +59,14 @@ jobs:
       release: ${{ steps.v.outputs.release }}
       sha: ${{ steps.v.outputs.sha }}
       release_id: ${{ steps.draft.outputs.id }}
+      # check の動かし方: full（必ずコンパイル）/ cache（main のキャッシュが古いときだけ）/ touch（キャッシュを読むだけ）/ 空（動かさない）
+      check: ${{ steps.plan.outputs.check }}
+      lint: ${{ steps.plan.outputs.lint }}
+      touch: ${{ steps.plan.outputs.touch }}
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # 最新のタグを調べるため
+          fetch-depth: 0 # 前回の実行で積んだ Release コミットを探すため
 
       - name: Decide version / whether to release
         id: v
@@ -57,46 +76,111 @@ jobs:
           sha="${{ github.sha }}"
           release=false
           version=$(jq -r .version src-tauri/tauri.conf.json)
+          tag_exists() { gh api "repos/${{ github.repository }}/git/ref/tags/v$1" >/dev/null 2>&1; }
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            # マージした PR のラベルからバージョンの上げ方を決める（大きい方を優先）
-            labels=$(gh api "repos/${{ github.repository }}/commits/$sha/pulls" --jq '.[].labels[].name' || true)
-            kind=""
-            for k in patch minor major; do
-              echo "$labels" | grep -qx "release:$k" && kind=$k
-            done
-            if [ -n "$kind" ]; then
-              # 最新のタグを基準にする（同じ実行をやり直しても二重に上がらない）
-              latest=$(git tag -l 'v*' --sort=-v:refname | head -n1)
-              IFS=. read -r ma mi pa <<< "${latest#v}"
-              case $kind in
-                major) version="$((ma + 1)).0.0" ;;
-                minor) version="$ma.$((mi + 1)).0" ;;
-                patch) version="$ma.$mi.$((pa + 1))" ;;
-              esac
-              echo "ラベル release:$kind → $latest から v$version に上げます"
-              if [ "$(git log -1 --format=%s origin/main)" = "Release v$version" ]; then
-                # 前回の実行でバージョンを上げるコミットは積めている
-                sha=$(git rev-parse origin/main)
-              elif ! gh api "repos/${{ github.repository }}/git/ref/tags/v$version" >/dev/null 2>&1; then
-                node scripts/bump.mjs "$version"
-                git config user.name "github-actions[bot]"
-                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                git commit -qam "Release v$version"
-                # GITHUB_TOKEN での push はワークフローを起動しないので、このままこの実行でリリースする
-                git push origin HEAD:main
-                sha=$(git rev-parse HEAD)
+            if ! tag_exists "$version"; then
+              # 手でバージョンを上げてあれば、ラベルに関係なくそのバージョンでリリースする
+              release=true
+            else
+              # マージした PR のラベルからバージョンの上げ方を決める（大きい方を優先）
+              labels=$(gh api "repos/${{ github.repository }}/commits/$sha/pulls" --jq '.[].labels[].name')
+              kind=""
+              for k in patch minor major; do
+                echo "$labels" | grep -qx "release:$k" && kind=$k
+              done
+              if [ -n "$kind" ]; then
+                # マージした時点のバージョンを基準にする（やり直しても同じバージョンになる）
+                IFS=. read -r ma mi pa <<< "$version"
+                case $kind in
+                  major) next="$((ma + 1)).0.0" ;;
+                  minor) next="$ma.$((mi + 1)).0" ;;
+                  patch) next="$ma.$mi.$((pa + 1))" ;;
+                esac
+                echo "ラベル release:$kind → v$version から v$next に上げます"
+                version=$next
+                if tag_exists "$version"; then
+                  echo "このマージは v$version としてリリース済みです"
+                else
+                  release=true
+                  done_sha=$(git log origin/main --format=%H -n1 --grep="^Release v$version\$")
+                  if [ -n "$done_sha" ]; then
+                    # 前回の実行でバージョンを上げるコミットは積めている
+                    sha=$done_sha
+                  else
+                    node scripts/bump.mjs "$version"
+                    git config user.name "github-actions[bot]"
+                    git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                    git commit -qam "Release v$version"
+                    # GITHUB_TOKEN での push はワークフローを起動しないので、このままこの実行でリリースする
+                    git push origin HEAD:main
+                    sha=$(git rev-parse HEAD)
+                  fi
+                fi
               fi
             fi
-            if gh api "repos/${{ github.repository }}/git/ref/tags/v$version" >/dev/null 2>&1; then
-              echo "v$version は既にあるのでリリースしません"
-            else
-              release=true
+            if [ "$release" = true ]; then
               echo "v$version を新しくリリースします ($sha)"
+            else
+              echo "リリースしません"
             fi
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "release=$release"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Decide which jobs to run
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          check="" lint=false touch=false
+          repo="${{ github.repository }}"
+          app_files='^(src/|src-tauri/|static/|package(-lock)?\.json$|(svelte|vite)\.config\.js$|tsconfig\.json$|\.github/workflows/build\.yml$)'
+          # この PR で <ジョブ名の正規表現> のジョブが <数> 個とも成功した、いちばん新しいコミット
+          last_passed() {
+            for c in $(gh api --paginate "repos/$repo/pulls/${{ github.event.pull_request.number }}/commits" --jq '.[].sha' | tail -n 30 | tac); do
+              n=$(gh api "repos/$repo/commits/$c/check-runs?per_page=100" \
+                --jq "[.check_runs[] | select((.name | test(\"$1\")) and .conclusion == \"success\")] | length")
+              if [ "$n" -ge "$2" ]; then echo "$c"; return; fi
+            done
+          }
+          # <ファイルの正規表現> に当たる変更が、最後に <ジョブ名の正規表現> が成功したコミットの後にあるか（なければ確認済み）
+          # 引数: <ファイルの正規表現> <ジョブ名の正規表現> <ジョブの数> <表示名>
+          changed_since_passed() {
+            base=$(last_passed "$2" "$3")
+            [ -n "$base" ] || return 0
+            since=$(gh api "repos/$repo/compare/$base...${{ github.event.pull_request.head.sha }}" --jq '.files[].filename')
+            echo "$4: ${base:0:7} で成功済み。その後に変わったファイル: $(echo "$since" | tr '\n' ' ')"
+            echo "$since" | grep -qE "$1"
+          }
+          case "${{ github.event_name }}" in
+            pull_request)
+              if [ "${{ github.event.pull_request.draft }}" = true ]; then
+                echo "下書きの PR なので何もしません"
+              else
+                files=$(gh api --paginate "repos/$repo/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
+                echo "$files"
+                # PR 全体で対象のファイルが変わっていても、最後に成功した後にドキュメントしか変えていなければ飛ばす
+                if echo "$files" | grep -qE "$app_files"; then
+                  if changed_since_passed "$app_files" '^check [(]' 2 check; then check=full; else echo "コンパイル確認は済んでいます"; fi
+                fi
+                if echo "$files" | grep -q '^\.github/'; then
+                  if changed_since_passed '^\.github/' '^lint$' 1 lint; then lint=true; else echo "actionlint は済んでいます"; fi
+                fi
+              fi
+              ;;
+            push) check=cache ;;
+            schedule) check=touch touch=true ;;
+            workflow_dispatch) check=full ;;
+          esac
+          echo "check=$check lint=$lint touch=$touch"
+          {
+            echo "check=$check"
+            echo "lint=$lint"
+            echo "touch=$touch"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create draft release (and tag)
         id: draft
@@ -122,7 +206,7 @@ jobs:
           EOF
           # 作成直後は一覧 API に出てこないことがあるので、タグ名で直接引いて再試行する
           find_id() {
-            for n in 1 2 3 4 5 6; do
+            for _ in 1 2 3 4 5 6; do
               id=$(gh release view "v$VERSION" --json databaseId -q .databaseId 2>/dev/null || true)
               [ -n "$id" ] && { echo "$id"; return; }
               sleep 5
@@ -145,55 +229,109 @@ jobs:
           echo "下書き Release: $id"
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
-  # コンパイルが通るかだけ確認。
-  # main でも動かして、そのキャッシュを main に保存する（PR で保存したキャッシュは他のブランチから使えないため）
-  # リリースのときは publish の後に回す（配布用ビルドと Mac の実行環境を取り合わないように。
-  # 配布用ビルドが通ればコンパイルは確認できているので、ここはキャッシュを残すためだけ）。
+  # コンパイル確認。main ではキャッシュを作る役目もある（PR で保存したキャッシュは他のブランチから使えないため）。
+  # リリースのときは publish の後に回す（配布用ビルドと Mac の実行環境を取り合わないように）。
   # リリースしないときは publish が skipped になるので、prepare の直後に動く
   check:
     needs: [prepare, publish]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.check != '' }}
     strategy:
       fail-fast: false
       matrix:
         platform: [macos-latest, windows-latest]
     runs-on: ${{ matrix.platform }}
+    env:
+      MODE: ${{ needs.prepare.outputs.check }}
     steps:
       - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
         with:
-          node-version: 22
-          cache: npm
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
+      # rust-cache のキーには入っている全ての Rust のバージョンが入る。ランナーに最初から入っている
+      # stable が更新されるとキーが変わってキャッシュが一つも当たらなくなるので、固定した版だけにする
+      - name: Remove other Rust toolchains
+        shell: bash
+        run: |
+          for t in $(rustup toolchain list --quiet); do
+            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
+          done
+          rustup toolchain list
+
+      # main・schedule: いまの内容のキャッシュが main にあるかだけ調べる（ダウンロードしない）
+      - name: Look up cache
+        id: lookup
+        if: env.MODE != 'full'
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: check
+          lookup-only: true
+          save-if: false
+
+      # full: 必ずコンパイル / cache・touch: キャッシュがないときだけコンパイルして保存
+      - name: Decide whether to compile
+        id: need
+        shell: bash
+        run: |
+          if [ "$MODE" = full ] || [ "${{ steps.lookup.outputs.cache-hit }}" != true ]; then
+            echo "compile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main に同じ内容のキャッシュがあるのでコンパイルしません"
+          fi
+
+      - uses: actions/setup-node@v5
+        if: steps.need.outputs.compile == 'true' || env.MODE == 'touch'
+        with:
+          node-version: 22
+          cache: npm
+
+      # touch でキャッシュがあるときは、読み込むだけ（読めば 7 日間消されない）
       - uses: swatinem/rust-cache@v2
+        if: steps.need.outputs.compile == 'true' || env.MODE == 'touch'
         with:
           workspaces: src-tauri -> target
           shared-key: check
           # PR では読むだけ（PR ごとに数百 MB のキャッシュが増えるのを防ぐ）
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && steps.need.outputs.compile == 'true' }}
 
       - run: npm ci
+        if: steps.need.outputs.compile == 'true'
 
       - name: Type check
+        if: steps.need.outputs.compile == 'true'
         run: npm run check
 
       # tauri のビルドスクリプトはフロントの出力先（build/）があることを前提にする
       - name: Build frontend
+        if: steps.need.outputs.compile == 'true'
         run: npm run build
 
       - name: Cargo check
+        if: steps.need.outputs.compile == 'true'
         working-directory: src-tauri
         run: cargo check --locked
 
+  # ワークフローの書き方の確認（.github/ を変えた PR だけ）
+  lint:
+    needs: prepare
+    if: needs.prepare.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: actionlint
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color
+
   # リリース用（Windows）: 配布用ビルドを作って下書き Release に添付
+  # schedule（touch）ではキャッシュを読み込むところまで（7 日で消されないように）
   build-windows:
     needs: prepare
-    if: needs.prepare.outputs.release == 'true'
+    if: needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -209,15 +347,25 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
+      - name: Remove other Rust toolchains # 理由は check のところ
+        shell: bash
+        run: |
+          for t in $(rustup toolchain list --quiet); do
+            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
+          done
+          rustup toolchain list
+
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
           shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.release == 'true' }}
 
       - run: npm ci
+        if: needs.prepare.outputs.release == 'true'
 
       - name: Check release id
+        if: needs.prepare.outputs.release == 'true'
         shell: bash
         run: |
           if [ -z "${{ needs.prepare.outputs.release_id }}" ]; then
@@ -226,6 +374,7 @@ jobs:
           fi
 
       - name: Build installer
+        if: needs.prepare.outputs.release == 'true'
         env:
           # アプリ内アップデート用のファイル（setup.exe.sig）に署名する鍵
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -234,6 +383,7 @@ jobs:
 
       # latest.json は publish で Mac の分と合わせて作る
       - name: Upload to the draft release
+        if: needs.prepare.outputs.release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -261,7 +411,7 @@ jobs:
   # （tauri build --target universal-apple-darwin だと 2 つを順番にビルドするので倍かかる）
   build-mac:
     needs: prepare
-    if: needs.prepare.outputs.release == 'true'
+    if: needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -282,20 +432,31 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
+      - name: Remove other Rust toolchains # 理由は check のところ
+        shell: bash
+        run: |
+          for t in $(rustup toolchain list --quiet); do
+            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
+          done
+          rustup toolchain list
+
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
           # 2 つのジョブは同じ OS なので、ターゲットで分けないとキャッシュが取り合いになる
           shared-key: release-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.release == 'true' }}
 
       - run: npm ci
+        if: needs.prepare.outputs.release == 'true'
 
       # フロントのビルド（beforeBuildCommand）も含む。バンドル（.app / dmg 作成）は bundle-mac でまとめてやる
       - name: Build binary
+        if: needs.prepare.outputs.release == 'true'
         run: npm run tauri -- build --target ${{ matrix.target }} --no-bundle --ci
 
       - uses: actions/upload-artifact@v4
+        if: needs.prepare.outputs.release == 'true'
         with:
           name: clipo-${{ matrix.target }}
           path: src-tauri/target/${{ matrix.target }}/release/clipo
@@ -358,6 +519,8 @@ jobs:
           security unlock-keychain -p "$kp" "$kc"
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" > /dev/null
+          # 既存のキーチェーンを 1 つずつの引数として渡すため、わざとクォートしない
+          # shellcheck disable=SC2046
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
           security find-identity -p codesigning "$kc"
