@@ -59,18 +59,24 @@ npm run tauri build   # 配布用にビルド
 
 ### リリースの手順
 
-バージョンを上げた PR を main にマージすると、GitHub Actions がタグ `v<バージョン>` を打ち、
+PR に次のラベルを付けて main にマージすると、GitHub Actions が最新のタグから次のバージョンを決め、
+バージョンを上げるコミット（`Release v<バージョン>`）を main に積んでタグ `v<バージョン>` を打ち、
 Mac 版と Windows 版をビルドして Release を公開します（両方のビルドが成功したときだけ公開）。
 
+| ラベル | 例 |
+| --- | --- |
+| `release:patch` | 0.4.1 → 0.4.2（不具合の修正） |
+| `release:minor` | 0.4.1 → 0.5.0（機能の追加） |
+| `release:major` | 0.4.1 → 1.0.0 |
+
 ```sh
-npm run bump minor        # 0.1.0 → 0.2.0（patch / major / 0.2.0 のような指定も可）
-git switch -c release/v0.2.0
-git commit -am "Release v0.2.0"
-gh pr create --fill       # マージするとリリースされる
+gh pr create --fill --label release:patch
 ```
 
-- バージョンを上げていない PR では、ビルドできるかの確認だけ行います
-- README などドキュメントだけの変更では、ビルドも動きません
+- ラベルのない PR では、ビルドできるかの確認だけ行います（まとめて出したいときは、最後の PR にだけ付ける）
+- 複数付いていたら大きい方を使います
+- README などドキュメントだけの変更では、ビルドも動きません（ラベルを付けてもリリースされません）
+- 手でバージョンを決めたいときは `npm run bump 1.0.0` でバージョンを上げた PR をマージしても、そのバージョンでリリースされます
 
 ## データの保存先
 
