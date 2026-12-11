@@ -1,9 +1,11 @@
 name: build
 
 # - PR: Mac と Windows でコンパイルが通るかだけ確認（速い。配布用ビルドはしない）
-# - main への push でバージョン（tauri.conf.json）が新しくなっていたら:
-#   CI がタグ v<version> を打って下書き Release を作り、両 OS の配布用ビルドを添付してから公開する
-# - main への push でもバージョンが同じならコンパイル確認だけ（キャッシュを main に残すため）
+# - main への push（PR のマージ）で、その PR に release:patch / release:minor / release:major の
+#   ラベルが付いていたら: CI が最新のタグから次のバージョンを決め、バージョンを上げるコミットを main に積み、
+#   タグ v<version> を打って下書き Release を作り、両 OS の配布用ビルドを添付してから公開する
+#   （ラベルがなくても、手でバージョン（tauri.conf.json）を上げてあればそのバージョンでリリースする）
+# - それ以外の main への push はコンパイル確認だけ（キャッシュを main に残すため）
 # ドキュメントだけの変更ではビルドしない（バージョンを上げる変更は package.json 等を含むので必ず動く）
 on:
   push:
@@ -40,27 +42,61 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      sha: ${{ steps.v.outputs.sha }}
       release_id: ${{ steps.draft.outputs.id }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # 最新のタグを調べるため
 
-      - name: Read version / decide whether to release
+      - name: Decide version / whether to release
         id: v
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version=$(jq -r .version src-tauri/tauri.conf.json)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          sha="${{ github.sha }}"
           release=false
+          version=$(jq -r .version src-tauri/tauri.conf.json)
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            # マージした PR のラベルからバージョンの上げ方を決める（大きい方を優先）
+            labels=$(gh api "repos/${{ github.repository }}/commits/$sha/pulls" --jq '.[].labels[].name' || true)
+            kind=""
+            for k in patch minor major; do
+              echo "$labels" | grep -qx "release:$k" && kind=$k
+            done
+            if [ -n "$kind" ]; then
+              # 最新のタグを基準にする（同じ実行をやり直しても二重に上がらない）
+              latest=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+              IFS=. read -r ma mi pa <<< "${latest#v}"
+              case $kind in
+                major) version="$((ma + 1)).0.0" ;;
+                minor) version="$ma.$((mi + 1)).0" ;;
+                patch) version="$ma.$mi.$((pa + 1))" ;;
+              esac
+              echo "ラベル release:$kind → $latest から v$version に上げます"
+              if [ "$(git log -1 --format=%s origin/main)" = "Release v$version" ]; then
+                # 前回の実行でバージョンを上げるコミットは積めている
+                sha=$(git rev-parse origin/main)
+              elif ! gh api "repos/${{ github.repository }}/git/ref/tags/v$version" >/dev/null 2>&1; then
+                node scripts/bump.mjs "$version"
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git commit -qam "Release v$version"
+                # GITHUB_TOKEN での push はワークフローを起動しないので、このままこの実行でリリースする
+                git push origin HEAD:main
+                sha=$(git rev-parse HEAD)
+              fi
+            fi
             if gh api "repos/${{ github.repository }}/git/ref/tags/v$version" >/dev/null 2>&1; then
               echo "v$version は既にあるのでリリースしません"
             else
               release=true
-              echo "v$version を新しくリリースします"
+              echo "v$version を新しくリリースします ($sha)"
             fi
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Create draft release (and tag)
         id: draft
@@ -96,10 +132,10 @@ jobs:
           if [ -n "$id" ]; then
             # 前回失敗して残った下書きを使い回す（下書きは公開するまでタグが作られない）
             echo "既存の下書き Release ($id) を使います"
-            gh api -X PATCH "repos/${{ github.repository }}/releases/$id" -f target_commitish="${{ github.sha }}" >/dev/null
+            gh api -X PATCH "repos/${{ github.repository }}/releases/$id" -f target_commitish="${{ steps.v.outputs.sha }}" >/dev/null
           else
             gh release create "v$VERSION" --draft --title "Clipo v$VERSION" \
-              --target "${{ github.sha }}" --notes-file notes.md --generate-notes
+              --target "${{ steps.v.outputs.sha }}" --notes-file notes.md --generate-notes
             id=$(find_id)
           fi
           if [ -z "$id" ]; then
@@ -161,6 +197,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: actions/setup-node@v5
         with:
@@ -231,6 +269,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: actions/setup-node@v5
         with:
@@ -269,6 +309,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: actions/setup-node@v5
         with:

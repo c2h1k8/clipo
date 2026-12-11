@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // バージョン番号を package.json / tauri.conf.json / Cargo.toml / Cargo.lock でそろえる
+// ふだんは PR の release:* ラベルで CI がこれを使って上げる（README の「リリースの手順」）
 //   npm run bump 0.2.0       … 指定したバージョンにする
 //   npm run bump patch|minor|major … いまの番号から上げる
 import { readFileSync, writeFileSync } from "node:fs";
@@ -44,4 +45,3 @@ const lock = readFileSync(files.lock, "utf8").replace(
 writeFileSync(files.lock, lock);
 
 console.log(`${current} → ${version}`);
-console.log(`次: git switch -c release/v${version} && git commit -am "Release v${version}" && gh pr create --fill`);
