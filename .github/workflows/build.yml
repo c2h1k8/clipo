@@ -5,6 +5,7 @@ name: build
 #   - アプリのコード（src/ src-tauri/ static/ package*.json 設定ファイル）かこのファイルが変わったとき:
 #     Mac と Windows でコンパイル確認（check）。キャッシュは main のものを読むだけ
 #   - .github/ が変わったとき: actionlint でワークフローの書き方を確認（lint）
+#   - どちらも、最後に成功したコミットの後にドキュメントなどしか変えていなければ飛ばす
 # - main への push（PR のマージ）
 #   - その PR に release:patch / release:minor / release:major のラベルが付いていたら: CI がマージ時点の
 #     バージョンから次のバージョンを決め、バージョンを上げるコミットを main に積み、タグ v<version> を打って
@@ -38,6 +39,7 @@ on:
 permissions:
   contents: write # タグと Release の作成に必要
   pull-requests: read # マージした PR のラベルと、PR で変わったファイルを調べる
+  checks: read # PR の前のコミットでチェックが成功しているかを調べる
 
 env:
   # Rust のバージョンを固定する。stable のままだと新しい Rust が出るたびに
@@ -134,15 +136,38 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           check="" lint=false touch=false
+          repo="${{ github.repository }}"
+          app_files='^(src/|src-tauri/|static/|package(-lock)?\.json$|(svelte|vite)\.config\.js$|tsconfig\.json$|\.github/workflows/build\.yml$)'
+          # この PR で <ジョブ名の正規表現> のジョブが <数> 個とも成功した、いちばん新しいコミット
+          last_passed() {
+            for c in $(gh api --paginate "repos/$repo/pulls/${{ github.event.pull_request.number }}/commits" --jq '.[].sha' | tail -n 30 | tac); do
+              n=$(gh api "repos/$repo/commits/$c/check-runs?per_page=100" \
+                --jq "[.check_runs[] | select((.name | test(\"$1\")) and .conclusion == \"success\")] | length")
+              if [ "$n" -ge "$2" ]; then echo "$c"; return; fi
+            done
+          }
+          # <ファイルの正規表現> に当たる変更が、最後に <ジョブ> が成功したコミットの後にあるか（なければ確認済み）
+          changed_since_passed() {
+            base=$(last_passed "$2" "$3")
+            [ -n "$base" ] || return 0
+            since=$(gh api "repos/$repo/compare/$base...${{ github.event.pull_request.head.sha }}" --jq '.files[].filename')
+            echo "$(echo "$2" | tr -d '^$(\\' | xargs): ${base:0:7} で成功済み。その後に変わったファイル: $(echo "$since" | tr '\n' ' ')"
+            echo "$since" | grep -qE "$1"
+          }
           case "${{ github.event_name }}" in
             pull_request)
               if [ "${{ github.event.pull_request.draft }}" = true ]; then
                 echo "下書きの PR なので何もしません"
               else
-                files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
+                files=$(gh api --paginate "repos/$repo/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
                 echo "$files"
-                echo "$files" | grep -qE '^(src/|src-tauri/|static/|package(-lock)?\.json$|(svelte|vite)\.config\.js$|tsconfig\.json$|\.github/workflows/build\.yml$)' && check=full
-                echo "$files" | grep -q '^\.github/' && lint=true
+                # PR 全体で対象のファイルが変わっていても、最後に成功した後にドキュメントしか変えていなければ飛ばす
+                if echo "$files" | grep -qE "$app_files"; then
+                  if changed_since_passed "$app_files" '^check \(' 2; then check=full; else echo "コンパイル確認は済んでいます"; fi
+                fi
+                if echo "$files" | grep -q '^\.github/'; then
+                  if changed_since_passed '^\.github/' '^lint$' 1; then lint=true; else echo "actionlint は済んでいます"; fi
+                fi
               fi
               ;;
             push) check=cache ;;
