@@ -3,7 +3,8 @@ name: Release build (Apple Silicon)
 # リリースのとき、build.yml の build-mac が起動する。Intel 用の実行ファイルを Apple Silicon のランナーでも
 # ビルドし、先にできた方を build-mac が使う（.github/scripts/race-mac-build.sh）。
 # Apple Silicon の方が速いが、混んでいてランナーを取れないことが多い。別のワークフローにしてあるので、
-# 取れなくても失敗してもリリースには影響しない。署名・dmg 作成・アップロードは build-mac だけがする
+# 取れなくても失敗してもリリースには影響しない。署名・dmg 作成・アップロードは build-mac だけがする。
+# build.yml の schedule からも、キャッシュを残す（なければ作る）ためだけに起動する（id が cache のとき）
 run-name: Release build (Apple Silicon) ${{ inputs.id }}
 
 on:
@@ -55,17 +56,21 @@ jobs:
 
       # キーには CPU の種類も入るので、Intel のランナーのキャッシュとは別になる
       - uses: swatinem/rust-cache@v2
+        id: cache
         with:
           workspaces: src-tauri -> target
           shared-key: release-${{ env.TARGET }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: npm ci
+        if: inputs.id != 'cache' || steps.cache.outputs.cache-hit != 'true'
 
       - name: Build binary
+        if: inputs.id != 'cache' || steps.cache.outputs.cache-hit != 'true'
         run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
 
       - uses: actions/upload-artifact@v4
+        if: inputs.id != 'cache'
         with:
           name: clipo-x86_64
           path: src-tauri/target/x86_64-apple-darwin/release/clipo

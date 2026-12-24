@@ -15,7 +15,7 @@ name: build
 #   - check はコンパイル確認が PR で済んでいるので、main のキャッシュがない・古いとき
 #     （依存や Rust を変えたとき）だけコンパイルして main に保存する（PR は main のキャッシュしか使えないため）
 # - 毎日（schedule）: 7 日使われないキャッシュは GitHub に消されるので、5 日以上使っていないものがあれば、
-#   check とリリース用のキャッシュを読み込んで消えないようにする。なければ何もしない（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
+#   check とリリース用のキャッシュを読み込んで消えないようにする。キャッシュがなければ、公開せずにビルドして作る（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
 # - 手動（workflow_dispatch）: コンパイル確認だけ
 # ドキュメントだけの変更ではどれも動かない
 on:
@@ -40,7 +40,6 @@ on:
 
 permissions:
   contents: write # タグと Release の作成に必要
-  actions: read # キャッシュを最後に使った日を調べる
   pull-requests: read # マージした PR のラベルと、PR で変わったファイルを調べる
   checks: read # PR の前のコミットでチェックが成功しているかを調べる
 
@@ -61,6 +60,11 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+      actions: write # schedule で、Apple Silicon 側のキャッシュを残すワークフローを起動する
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
@@ -156,20 +160,29 @@ jobs:
             push) check=cache ;;
             schedule)
               gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" > caches.json
+              arm=""
               for prefix in v0-rust-check-Windows_NT-x64- v0-rust-check-intel-Darwin-x64- \
-                v0-rust-release-Windows_NT-x64- v0-rust-release-x86_64-apple-darwin-Darwin-x64-; do
+                v0-rust-release-Windows_NT-x64- v0-rust-release-x86_64-apple-darwin-Darwin-x64- \
+                v0-rust-release-x86_64-apple-darwin-Darwin-arm64- v0-rust-check-intel-Darwin-arm64-; do
                 days=$(jq -rs --arg p "$prefix" '
                   [.[].actions_caches[] | select(.key | startswith($p))
                     | .last_accessed_at | sub("\\.[0-9]+Z$"; "Z") | fromdate]
                   | if length == 0 then "none" else ((now - max) / 86400 | floor) end' caches.json)
                 echo "$prefix 最後に使ってから: $days 日"
-                case "$prefix $days" in
-                  # check はキャッシュがなければ作る。リリース用は読み込むだけなので、なければ何もできない
-                  v0-rust-check-*" none") check=touch touch=true ;;
-                  *" none") ;;
-                  *) if [ "$days" -ge 5 ]; then check=touch touch=true; fi ;;
+                # 5 日以上使っていないか、なければ動かす（なければ作る）
+                if [ "$days" != none ] && [ "$days" -lt 5 ]; then continue; fi
+                case "$prefix" in
+                  # Apple Silicon はランナーを取れずに失敗することが多いので、起動するのは 1 日に 1 つだけ
+                  *-Darwin-arm64-) [ -n "$arm" ] || arm=$prefix ;;
+                  *) check=touch touch=true ;;
                 esac
               done
+              case "$arm" in
+                v0-rust-release-*)
+                  gh workflow run release-mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$GITHUB_SHA" -f id=cache ;;
+                v0-rust-check-*)
+                  gh workflow run mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main ;;
+              esac
               ;;
             workflow_dispatch) check=full ;;
           esac
@@ -334,7 +347,7 @@ jobs:
           ./actionlint -color
 
   # リリース用（Windows）: 配布用ビルドを作って下書き Release に添付
-  # schedule（touch）ではキャッシュを読み込むところまで（7 日で消されないように）
+  # schedule（touch）ではキャッシュを読み込む（7 日で消されないように）。合うものがなければビルドして作る
   build-windows:
     needs: prepare
     if: needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true'
@@ -362,13 +375,19 @@ jobs:
           rustup toolchain list
 
       - uses: swatinem/rust-cache@v2
+        id: cache
         with:
           workspaces: src-tauri -> target
           shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.release == 'true' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: npm ci
-        if: needs.prepare.outputs.release == 'true'
+        if: needs.prepare.outputs.release == 'true' || steps.cache.outputs.cache-hit != 'true'
+
+      # schedule で、いまの依存や Rust に合うキャッシュがなかったとき: 次のリリースのために作っておく
+      - name: Build for the cache only
+        if: needs.prepare.outputs.release != 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: npm run tauri -- build --no-bundle --ci
 
       - name: Check release id
         if: needs.prepare.outputs.release == 'true'
@@ -469,7 +488,7 @@ jobs:
 
   # リリース用（Mac）: Intel 用の実行ファイルをビルドし、署名して dmg を作り、下書き Release に添付。
   # Apple Silicon 用もあるとき（APPLE_SILICON が "true"）は、1 つ（両対応）にまとめてから署名する。
-  # schedule（touch）ではキャッシュを読み込むところまで
+  # schedule（touch）ではキャッシュを読み込む。合うものがなければビルドして作る
   build-mac:
     needs: [prepare, build-mac-arm]
     # build-mac-arm は飛ばされていてもよいが、失敗していたら動かさない
@@ -524,10 +543,15 @@ jobs:
         with:
           workspaces: src-tauri -> target
           shared-key: release-${{ env.TARGET }}
-          save-if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.release == 'true' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: npm ci
-        if: needs.prepare.outputs.release == 'true'
+        if: needs.prepare.outputs.release == 'true' || steps.cache.outputs.cache-hit != 'true'
+
+      # schedule で、いまの依存や Rust に合うキャッシュがなかったとき: 次のリリースのために作っておく
+      - name: Build for the cache only
+        if: needs.prepare.outputs.release != 'true' && steps.cache.outputs.cache-hit != 'true'
+        run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
 
       # フロントのビルド（beforeBuildCommand）も含む。バンドル（.app / dmg 作成）は証明書を入れてから下でやる
       - name: Build binary
