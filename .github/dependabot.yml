@@ -1,0 +1,7 @@
+# 固定している Rust より新しい版が出たら PR を作る。リリースのラベルは付かないので、マージしてもリリースはされない
+version: 2
+updates:
+  - package-ecosystem: rust-toolchain
+    directory: /.github/rust
+    schedule:
+      interval: weekly

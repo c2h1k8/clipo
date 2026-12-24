@@ -48,10 +48,6 @@ env:
   # "true" にすると、両対応（universal）の dmg とアップデート用ファイルを作る。
   # そのときは README とリリースノートの Mac の説明（_x64.dmg）も直す
   APPLE_SILICON: "false"
-  # Rust のバージョンを固定する。stable のままだと新しい Rust が出るたびに
-  # rust-cache のキーが変わり、リリース用キャッシュが一度も当たらなくなる（リリースは間隔が空くため）。
-  # 上げるときはここを書き換える（その次のビルドだけキャッシュなしになる）
-  RUST_TOOLCHAIN: "1.100.0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -157,7 +153,14 @@ jobs:
               if [ "$needed" = true ]; then check=full; fi
               lint=$(.github/scripts/needs-check.sh lint)
               ;;
-            push) check=cache ;;
+            push)
+              check=cache
+              # Rust の版を変えたときは、リリース用のキャッシュもすぐ作り直す（リリースのときは、そのビルドが作る）
+              if [ "${{ steps.v.outputs.release }}" != true ] \
+                && ! git diff --quiet "${{ github.event.before }}" "$GITHUB_SHA" -- .github/rust .github/actions/rust; then
+                check=touch touch=true
+              fi
+              ;;
             schedule)
               gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" > caches.json
               for prefix in v0-rust-check-Windows_NT-x64- v0-rust-check-intel-Darwin-x64- \
@@ -262,19 +265,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      # rust-cache のキーには入っている全ての Rust のバージョンが入る。ランナーに最初から入っている
-      # stable が更新されるとキーが変わってキャッシュが一つも当たらなくなるので、固定した版だけにする
-      - name: Remove other Rust toolchains
-        shell: bash
-        run: |
-          for t in $(rustup toolchain list --quiet); do
-            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
-          done
-          rustup toolchain list
+      - uses: ./.github/actions/rust
 
       # main・schedule: いまの内容のキャッシュが main にあるかだけ調べる（ダウンロードしない）
       - name: Look up cache
@@ -358,17 +349,7 @@ jobs:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Remove other Rust toolchains # 理由は check のところ
-        shell: bash
-        run: |
-          for t in $(rustup toolchain list --quiet); do
-            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
-          done
-          rustup toolchain list
+      - uses: ./.github/actions/rust
 
       - uses: swatinem/rust-cache@v2
         id: cache
@@ -447,18 +428,9 @@ jobs:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.TARGET }}
-
-      - name: Remove other Rust toolchains # 理由は check のところ
-        shell: bash
-        run: |
-          for t in $(rustup toolchain list --quiet); do
-            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
-          done
-          rustup toolchain list
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -521,18 +493,9 @@ jobs:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.TARGET }}
-
-      - name: Remove other Rust toolchains # 理由は check のところ
-        shell: bash
-        run: |
-          for t in $(rustup toolchain list --quiet); do
-            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
-          done
-          rustup toolchain list
 
       - uses: swatinem/rust-cache@v2
         id: cache

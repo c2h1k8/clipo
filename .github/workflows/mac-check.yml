@@ -47,25 +47,10 @@ jobs:
           # 書き込みできるトークンを、npm や cargo のビルドスクリプトから読める所に残さない
           persist-credentials: false
 
-      # build.yml と同じ版を使う（rust-cache のキーにも入るので、違うと main のキャッシュが当たらない）
-      - name: Read the Rust version
-        run: |
-          v=$(sed -nE 's/^  RUST_TOOLCHAIN: "([^"]+)".*/\1/p' .github/workflows/build.yml)
-          [ -n "$v" ] || { echo "::error::build.yml から RUST_TOOLCHAIN を読めませんでした"; exit 1; }
-          echo "RUST_TOOLCHAIN=$v" >> "$GITHUB_ENV"
-
       # どちらのランナーでも、配布している Intel 用のコードを確認する（どちらの結果でも意味が同じになるように）
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: x86_64-apple-darwin
-
-      - name: Remove other Rust toolchains # 理由は build.yml の check のところ
-        run: |
-          for t in $(rustup toolchain list --quiet); do
-            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
-          done
-          rustup toolchain list
 
       - uses: actions/setup-node@v5
         with:
