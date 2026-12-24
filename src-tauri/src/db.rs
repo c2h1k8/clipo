@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -31,8 +31,6 @@ pub struct Item {
     /// 呼び出し用の短い名前（検索でいちばん上に出る）
     pub keyword: Option<String>,
     pub use_count: i64,
-    /// ファイルカードで、元のファイルが見つからないものがある
-    pub missing: bool,
     /// 翻訳済みならその訳文
     pub translated: Option<String>,
     pub tags: Vec<i64>,
@@ -140,6 +138,10 @@ pub struct Db {
 
 const PREVIEW_CHARS: usize = 400;
 
+fn char_count(text: Option<&str>) -> Option<i64> {
+    text.map(|t| t.chars().count() as i64)
+}
+
 impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
@@ -182,9 +184,20 @@ impl Db {
         let _ = conn.execute("ALTER TABLE items ADD COLUMN translated TEXT", []);
         let _ = conn.execute("ALTER TABLE items ADD COLUMN keyword TEXT", []);
         let _ = conn.execute("ALTER TABLE items ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0", []);
+        // 一覧のたびに全文を数え直さないための文字数。既存のカードは最初の 1 回だけ数えて埋める
+        if conn.execute("ALTER TABLE items ADD COLUMN char_count INTEGER", []).is_ok() {
+            conn.execute("UPDATE items SET char_count = length(text) WHERE text IS NOT NULL", [])?;
+        }
         let db = Self { conn };
         db.migrate()?;
         Ok(db)
+    }
+
+    /// 一覧・検索用の読み取り専用の接続。WAL なので、検索中も記録や貼り付けの書き込みと待ち合わない。
+    /// テーブルの用意は open がするので、必ず open の後に呼ぶ
+    pub fn open_reader(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        Ok(Self { conn })
     }
 
     /// v0.2: お気に入り・定型文・タグ付きを「保存」(favorite 列) にまとめる
@@ -247,33 +260,22 @@ impl Db {
         }
         self.conn.execute(
             "INSERT INTO items (kind, text, image_path, thumb_path, width, height, hash,
-                source_name, source_id, source_icon, created_at, used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                source_name, source_id, source_icon, created_at, used_at, char_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
             params![
                 it.kind, it.text, it.image_path, it.thumb_path, it.width, it.height, it.hash,
-                it.source_name, it.source_id, it.source_icon, now
+                it.source_name, it.source_id, it.source_icon, now, char_count(it.text)
             ],
         )?;
         Ok((self.conn.last_insert_rowid(), true))
     }
 
     fn row_to_item(r: &Row) -> rusqlite::Result<Item> {
-        let text: Option<String> = r.get("text")?;
-        let (preview, char_count) = match &text {
-            Some(t) => {
-                let count = t.chars().count();
-                // ファイルカードはパスの一覧なので切り詰めない（個数を正しく出すため）
-                let kind: String = r.get("kind")?;
-                let preview = if kind == "file" { t.clone() } else { t.chars().take(PREVIEW_CHARS).collect() };
-                (preview, count as i64)
-            }
-            None => (String::new(), 0),
-        };
         Ok(Item {
             id: r.get("id")?,
             kind: r.get("kind")?,
-            preview,
-            char_count,
+            preview: r.get::<_, Option<String>>("preview")?.unwrap_or_default(),
+            char_count: r.get("chars")?,
             image_path: r.get("image_path")?,
             thumb_path: r.get("thumb_path")?,
             width: r.get("width")?,
@@ -287,14 +289,19 @@ impl Db {
             title: r.get("title")?,
             keyword: r.get("keyword")?,
             use_count: r.get("use_count")?,
-            missing: false,
             translated: r.get("translated")?,
             tags: vec![],
         })
     }
 
     pub fn list(&self, f: &Filter) -> rusqlite::Result<Vec<Item>> {
-        let mut sql = String::from("SELECT * FROM items i WHERE 1=1");
+        // 長いテキストは先頭だけ取り出す（ファイルカードはパスの一覧なので、個数を正しく出すため切り詰めない）
+        let mut sql = format!(
+            "SELECT id, kind, CASE WHEN kind = 'file' THEN text ELSE substr(text, 1, {PREVIEW_CHARS}) END AS preview,
+                COALESCE(char_count, length(text), 0) AS chars, image_path, thumb_path, width, height,
+                source_name, source_id, source_icon, created_at, used_at, favorite, title, keyword, use_count, translated
+             FROM items i WHERE 1=1"
+        );
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![];
         let saved = f.tab == "saved";
         if saved {
@@ -377,6 +384,17 @@ impl Db {
                 .collect::<Result<_, _>>()?;
         }
         Ok(items)
+    }
+
+    /// ファイルカードの中身 (パスの一覧, 控えの場所)
+    pub fn file_paths(&self, id: i64) -> rusqlite::Result<Option<(String, Option<String>)>> {
+        self.conn
+            .query_row(
+                "SELECT text, image_path FROM items WHERE id = ?1 AND kind = 'file' AND text IS NOT NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
     }
 
     /// 元のテキスト（翻訳前）
@@ -546,16 +564,16 @@ impl Db {
             self.conn.execute(
                 "UPDATE items SET favorite = 1, title = ?1, keyword = ?2, hash = ?3,
                     translated = CASE WHEN text = ?4 THEN translated ELSE NULL END,
-                    text = ?4
+                    text = ?4, char_count = ?6
                  WHERE id = ?5",
-                params![title, keyword, hash, text, id],
+                params![title, keyword, hash, text, id, char_count(Some(text))],
             )?;
             return Ok(Some(id));
         }
         self.conn.execute(
-            "INSERT INTO items (kind, text, hash, source_name, source_id, created_at, used_at, favorite, title, keyword)
-             VALUES ('text', ?1, ?2, '自分で作成', 'clipo.saved', ?3, ?3, 1, ?4, ?5)",
-            params![text, hash, now, title, keyword],
+            "INSERT INTO items (kind, text, hash, source_name, source_id, created_at, used_at, favorite, title, keyword, char_count)
+             VALUES ('text', ?1, ?2, '自分で作成', 'clipo.saved', ?3, ?3, 1, ?4, ?5, ?6)",
+            params![text, hash, now, title, keyword, char_count(Some(text))],
         )?;
         Ok(Some(self.conn.last_insert_rowid()))
     }
@@ -615,9 +633,9 @@ impl Db {
             } else {
                 let now = now_ms();
                 tx.execute(
-                    "INSERT INTO items (kind, text, hash, source_name, source_id, created_at, used_at, favorite, title, keyword, use_count)
-                     VALUES ('text', ?1, ?2, '読み込み', 'clipo.saved', ?3, ?3, 1, ?4, ?5, ?6)",
-                    params![it.text, hash, now, it.title, it.keyword, it.use_count],
+                    "INSERT INTO items (kind, text, hash, source_name, source_id, created_at, used_at, favorite, title, keyword, use_count, char_count)
+                     VALUES ('text', ?1, ?2, '読み込み', 'clipo.saved', ?3, ?3, 1, ?4, ?5, ?6, ?7)",
+                    params![it.text, hash, now, it.title, it.keyword, it.use_count, char_count(Some(&it.text))],
                 )?;
                 added += 1;
                 tx.last_insert_rowid()
@@ -714,5 +732,110 @@ impl Db {
             })
         })?
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter(query: &str) -> Filter {
+        Filter {
+            tab: "history".into(),
+            tag_id: None,
+            kind: None,
+            source_id: None,
+            query: Some(query.into()),
+            limit: None,
+            since: None,
+            until: None,
+        }
+    }
+
+    fn item<'a>(kind: &'a str, text: &'a str, hash: &'a str) -> NewItem<'a> {
+        NewItem {
+            kind,
+            text: Some(text),
+            image_path: None,
+            thumb_path: None,
+            width: None,
+            height: None,
+            hash,
+            source_name: None,
+            source_id: None,
+            source_icon: None,
+        }
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("clipo-db-{name}-{}-{}", std::process::id(), now_ms()));
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn list_truncates_text_but_searches_all_of_it() {
+        let dir = TempDir::new("list");
+        let path = dir.0.join("t.sqlite3");
+        let db = Db::open(&path).unwrap();
+        let reader = Db::open_reader(&path).unwrap();
+        let long = format!("{}おわり", "あ".repeat(1000));
+        db.insert_or_bump(&item("text", &long, "a")).unwrap();
+        let files = "/tmp/long-file-name\n".repeat(100);
+        db.insert_or_bump(&item("file", &files, "b")).unwrap();
+
+        // 書き込み用の接続で入れたものが、読み取り用ですぐ見える。401 文字目より後ろも検索できる
+        let hit = reader.list(&filter("おわり")).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].preview, "あ".repeat(PREVIEW_CHARS));
+        assert_eq!(hit[0].char_count, 1003);
+        // ファイルカードは切り詰めない
+        let hit = reader.list(&filter("/ファイル")).unwrap();
+        assert_eq!(hit[0].preview, files);
+        assert_eq!(reader.file_paths(hit[0].id).unwrap().unwrap().0, files);
+    }
+
+    #[test]
+    fn char_count_is_filled_and_follows_edits() {
+        let dir = TempDir::new("count");
+        let path = dir.0.join("t.sqlite3");
+        let db = Db::open(&path).unwrap();
+        let (id, _) = db.insert_or_bump(&item("text", "日本語", "a")).unwrap();
+        // 文字数の列がない以前の DB を開く
+        db.conn.execute("ALTER TABLE items DROP COLUMN char_count", []).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.list(&filter("")).unwrap()[0].char_count, 3);
+        db.save_item(Some(id), "", "", Some("12345")).unwrap();
+        let saved = db.list(&Filter { tab: "saved".into(), ..filter("") }).unwrap();
+        assert_eq!(saved[0].char_count, 5);
+    }
+
+    /// 速さの確認用: cargo test --release -- --ignored --nocapture list_speed
+    #[test]
+    #[ignore]
+    fn list_speed() {
+        let dir = TempDir::new("speed");
+        let path = dir.0.join("t.sqlite3");
+        let db = Db::open(&path).unwrap();
+        for i in 0..500 {
+            let size = if i % 10 == 0 { 20_000 } else { 10 };
+            let text = format!("{i} {}", "2026-12-24 ERROR 会議の資料 select * from users;\n".repeat(size));
+            db.insert_or_bump(&item("text", &text, &i.to_string())).unwrap();
+        }
+        let reader = Db::open_reader(&path).unwrap();
+        for q in ["", "会議", "zqx"] {
+            let t = std::time::Instant::now();
+            let n = reader.list(&filter(q)).unwrap().len();
+            println!("{q:?}: {n} rows {:?}", t.elapsed());
+        }
     }
 }

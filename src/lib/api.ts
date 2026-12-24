@@ -20,8 +20,6 @@ export type Item = {
   /** 呼び出し用の短い名前 */
   keyword: string | null;
   use_count: number;
-  /** ファイルカードで、元のファイルが見つからないものがある */
-  missing: boolean;
   translated: string | null;
   tags: number[];
 };
@@ -80,8 +78,9 @@ export const TRANSFORMS: [string, string][] = [
 export type Tab = { kind: "history" } | { kind: "saved"; tag: number | null };
 
 export const api = {
+  /** null は「次の検索が来たので飛ばした」 */
   listItems: (tab: Tab, sourceId: string | null, query: string, range: [number, number] | null = null, kind: KindFilter | null = null) =>
-    invoke<Item[]>("list_items", {
+    invoke<Item[] | null>("list_items", {
       filter: {
         kind,
         tab: tab.kind,
@@ -93,6 +92,8 @@ export const api = {
         until: range?.[1] ?? null,
       },
     }),
+  /** 元のファイルがあるかを裏で調べる。結果は "files-checked" イベントで [id, 見つからない] が届く */
+  checkFiles: (ids: number[]) => invoke<void>("check_files", { ids }),
   itemText: (id: number) => invoke<string | null>("item_text", { id }),
   sourceApps: () => invoke<SourceApp[]>("source_apps"),
   listTags: () => invoke<Tag[]>("list_tags"),

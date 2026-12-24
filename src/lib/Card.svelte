@@ -11,6 +11,7 @@
     focused,
     now,
     busy = false,
+    missing = false,
     order = null,
     dimmed = false,
     onclick,
@@ -26,6 +27,8 @@
     focused: boolean;
     now: number;
     busy?: boolean;
+    /** ファイルカードで、元のファイルが見つからないものがある */
+    missing?: boolean;
     /** 複数選択時の選んだ順番（1始まり） */
     order?: number | null;
     dimmed?: boolean;
@@ -131,7 +134,7 @@
     {#if item.kind === "image"}
       <img src={fileSrc(item.thumb_path)} alt="" loading="lazy" draggable="false" />
     {:else if item.kind === "file"}
-      <div class="files" class:missing={item.missing}>
+      <div class="files" class:missing>
         {#if item.thumb_path}
           <img class="ficon" src={fileSrc(item.thumb_path)} alt="" draggable="false" />
         {:else}
@@ -167,7 +170,7 @@
         {item.saved ? (item.use_count ? `${item.use_count}回使用` : "未使用") : timeAgo(item.used_at, now)}
         {#if item.kind === "image" && item.width}· {item.width}×{item.height}{/if}
         {#if item.kind === "text" && item.char_count > 0 && !translated}· {item.char_count}字{/if}
-        {#if item.kind === "file" && item.missing}· <b class="warn">見つかりません</b>{/if}
+        {#if item.kind === "file" && missing}· <b class="warn">見つかりません</b>{/if}
       </span>
     </span>
     <span class="end">

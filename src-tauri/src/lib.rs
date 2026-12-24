@@ -1,6 +1,8 @@
 mod db;
+mod filecheck;
 mod platform;
 mod settings;
+mod slowlog;
 mod taps;
 mod translate;
 mod updater;
@@ -10,9 +12,9 @@ use settings::Settings;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
@@ -39,6 +41,11 @@ enum Action {
 
 pub struct AppState {
     db: Mutex<Db>,
+    /// 一覧・検索用の読み取り専用の接続（検索が長引いても、記録や貼り付けを待たせない）
+    reader: Mutex<Db>,
+    /// いちばん新しい一覧の要求の番号（順番待ちのあいだに古くなった検索を捨てる）
+    list_seq: AtomicU64,
+    file_checks: filecheck::FileChecks,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
     data_dir: PathBuf,
@@ -864,21 +871,81 @@ fn load_contents(
 
 // ───────────────────────── コマンド ─────────────────────────
 
+// async でないコマンドはメインスレッド（画面と同じ）で動き、終わるまでアプリ全体が固まる。
+// 一覧の読み取りは時間がかかりうるので、別スレッドで読み取り専用の接続を使う
+async fn read_db<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&Db) -> rusqlite::Result<T> + Send + 'static,
+) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>().reader.lock().unwrap()).map_err(e))
+        .await
+        .map_err(e)?
+}
+
+/// 一覧・検索。待っているあいだに次の要求が来ていたら、検索せずに None を返す
 #[tauri::command]
-fn list_items(state: State<AppState>, filter: Filter) -> Res<Vec<Item>> {
-    let mut items = state.db.lock().unwrap().list(&filter).map_err(e)?;
-    // アイコンのファイルが消えていたら頭文字バッジ表示にする
-    for it in items.iter_mut() {
-        if it.source_icon.as_deref().is_some_and(|p| !std::path::Path::new(p).exists()) {
-            it.source_icon = None;
+async fn list_items(app: AppHandle, filter: Filter) -> Res<Option<Vec<Item>>> {
+    let seq = app.state::<AppState>().list_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let start = Instant::now();
+        let (mut items, waited, listed) = {
+            let db = state.reader.lock().unwrap();
+            if state.list_seq.load(Ordering::SeqCst) != seq {
+                return Ok(None);
+            }
+            let waited = start.elapsed();
+            (db.list(&filter).map_err(e)?, waited, start.elapsed())
+        };
+        // アイコンのファイルが消えていたら頭文字バッジ表示にする（アプリの数だけ調べる）
+        let mut exists: HashMap<String, bool> = HashMap::new();
+        for it in items.iter_mut() {
+            let Some(p) = &it.source_icon else { continue };
+            if !*exists.entry(p.clone()).or_insert_with(|| std::path::Path::new(p).exists()) {
+                it.source_icon = None;
+            }
         }
-        if it.kind == "file" {
-            let text = state.db.lock().unwrap().original_text(it.id).ok().flatten().unwrap_or_default();
-            let backup = it.image_path.as_deref();
-            it.missing = !text.lines().all(|p| resolve_file(p, backup).is_some());
-        }
+        let total = start.elapsed();
+        slowlog::record(&state.data_dir, total, || {
+            format!(
+                "list rows={} wait={}ms sql={}ms icons={}ms",
+                items.len(),
+                waited.as_millis(),
+                (listed - waited).as_millis(),
+                (total - listed).as_millis()
+            )
+        });
+        Ok(Some(items))
+    })
+    .await
+    .map_err(e)?
+}
+
+/// ファイルカードの元ファイルがあるかを裏で調べる。結果は "files-checked" で届く。
+/// 共有フォルダなどでは 1 回に何秒もかかることがあるので、一覧の表示とは切り離す
+#[tauri::command]
+fn check_files(app: AppHandle, state: State<AppState>, ids: Vec<i64>) {
+    if state.file_checks.request(ids) {
+        std::thread::spawn(move || run_file_checks(&app));
     }
-    Ok(items)
+}
+
+fn run_file_checks(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    while let Some(id) = state.file_checks.next() {
+        let paths = state.reader.lock().unwrap().file_paths(id).ok().flatten();
+        let Some((text, backup)) = paths else {
+            state.file_checks.done(id);
+            continue;
+        };
+        let start = Instant::now();
+        let missing = !text.lines().all(|p| resolve_file(p, backup.as_deref()).is_some());
+        slowlog::record(&state.data_dir, start.elapsed(), || {
+            format!("filecheck files={} total={}ms", text.lines().count(), start.elapsed().as_millis())
+        });
+        state.file_checks.done(id);
+        let _ = app.emit_to(PANEL, "files-checked", (id, missing));
+    }
 }
 
 #[tauri::command]
@@ -887,13 +954,13 @@ fn item_text(state: State<AppState>, id: i64) -> Res<Option<String>> {
 }
 
 #[tauri::command]
-fn source_apps(state: State<AppState>) -> Res<Vec<SourceApp>> {
-    state.db.lock().unwrap().source_apps().map_err(e)
+async fn source_apps(app: AppHandle) -> Res<Vec<SourceApp>> {
+    read_db(app, |db| db.source_apps()).await
 }
 
 #[tauri::command]
-fn list_tags(state: State<AppState>) -> Res<Vec<Tag>> {
-    state.db.lock().unwrap().list_tags().map_err(e)
+async fn list_tags(app: AppHandle) -> Res<Vec<Tag>> {
+    read_db(app, |db| db.list_tags()).await
 }
 
 #[tauri::command]
@@ -1391,9 +1458,14 @@ fn init_state(app: &AppHandle) -> Res<AppState> {
     let _ = std::fs::remove_dir_all(data_dir.join(EXPORT_DIR));
     let settings_path = app.path().app_config_dir().map_err(e)?.join("settings.json");
     let settings = Settings::load(&settings_path).normalized();
-    let db = Db::open(&data_dir.join("clipo.sqlite3")).map_err(e)?;
+    let db_path = data_dir.join("clipo.sqlite3");
+    let db = Db::open(&db_path).map_err(e)?;
+    let reader = Db::open_reader(&db_path).map_err(e)?;
     Ok(AppState {
         db: Mutex::new(db),
+        reader: Mutex::new(reader),
+        list_seq: AtomicU64::new(0),
+        file_checks: Default::default(),
         settings: Mutex::new(settings),
         settings_path,
         data_dir,
@@ -1542,6 +1614,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_items,
+            check_files,
             item_text,
             source_apps,
             list_tags,

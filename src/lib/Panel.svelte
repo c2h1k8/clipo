@@ -15,7 +15,7 @@
     ? { enter: "⏎", shift: "⇧", del: "⌫", alt: "⌥" }
     : { enter: "Enter", shift: "Shift+", del: "Del", alt: "Alt+" };
 
-  let items = $state<Item[]>([]);
+  let items = $state.raw<Item[]>([]);
   let tags = $state<Tag[]>([]);
   let apps = $state<SourceApp[]>([]);
   let tab = $state<Tab>({ kind: "history" });
@@ -91,6 +91,42 @@
     rows = layout.rows;
     api.resizePanel(layout.height);
   });
+
+  // 見えている付近のカードだけを描画する（残りは同じ大きさの空の枠）。
+  // 全部描画すると、検索で 1 文字打つたびに最大 300 枚を作り直すことになる
+  let scrollX = $state(0);
+  /** 多段のときの 1 ページの送り幅 */
+  const PAGE_W = $derived(panelWidth - PAD_X + GAP);
+  /** 1段のときの各カードの左端。日付の区切り線（幅 1）のぶんだけずれていく */
+  const lefts = $derived.by(() => {
+    if (paged) return [];
+    let x = lead ? 150 + GAP : 0;
+    return items.map((_, i) => {
+      if (isDayStart(i)) x += 1 + GAP;
+      const left = x;
+      x += CARD_W + GAP;
+      return left;
+    });
+  });
+  /** 描画する範囲 [from, to]。多段ならページ番号、1段ならカード番号。左右に 1 画面ぶん余分に描く */
+  const drawFrom = $derived.by(() => {
+    if (paged) return Math.floor(scrollX / PAGE_W) - 1;
+    const i = lefts.findIndex((x) => x + CARD_W >= scrollX - panelWidth);
+    return i < 0 ? items.length : i;
+  });
+  const drawTo = $derived.by(() => {
+    if (paged) return Math.ceil(scrollX / PAGE_W) + 1;
+    return lefts.findLastIndex((x) => x <= scrollX + 2 * panelWidth);
+  });
+
+  /** 元のファイルが見つからないファイルカード（裏で調べた結果） */
+  let missing = $state<Record<number, boolean>>({});
+  $effect(() => {
+    const drawn = paged ? items.slice(Math.max(0, drawFrom * layout.perPage - lead), (drawTo + 1) * layout.perPage - lead) : items.slice(drawFrom, drawTo + 1);
+    const ids = drawn.filter((i) => i.kind === "file").map((i) => i.id);
+    if (ids.length) api.checkFiles(ids);
+  });
+
   /** 背景の不透明度 0〜100（設定） */
   let opacity = $state(30);
 
@@ -107,12 +143,29 @@
     toastTimer = setTimeout(() => (toast = null), ms);
   }
 
+  let loadSeq = 0;
+  /** 選択を先頭に戻す読み込みが、まだ画面に反映されていない */
+  let resetPending = false;
+
+  /** タグとコピー元の一覧も読み直す */
   async function reload(keepSelection = true) {
-    const [it, tg, ap] = await Promise.all([api.listItems(tab, sourceId, query, dateRangeBounds(dateRange), kindFilter), api.listTags(), api.sourceApps()]);
+    await Promise.all([
+      loadItems(keepSelection),
+      api.listTags().then((t) => (tags = t)),
+      api.sourceApps().then((a) => (apps = a)),
+    ]);
+  }
+
+  async function loadItems(keepSelection: boolean) {
+    const seq = ++loadSeq;
+    if (!keepSelection) resetPending = true;
+    const it = await api.listItems(tab, sourceId, query, dateRangeBounds(dateRange), kindFilter);
+    // 待っているあいだに次の読み込みが始まっていたら、そちらの結果だけを使う
+    if (!it || seq !== loadSeq) return;
     items = it;
-    tags = tg;
-    apps = ap;
-    if (keepSelection) {
+    const reset = resetPending;
+    resetPending = false;
+    if (!reset) {
       const ids = new Set(it.map((i) => i.id));
       selected = selected.filter((id) => ids.has(id));
       focusIdx = Math.min(focusIdx, Math.max(0, it.length - 1));
@@ -1093,7 +1146,7 @@
     // タグは保存の中の分類なので、#名前 を打ったら保存タブで探す
     if (tab.kind === "history" && /(?:^|\s)[#＃]/.test(query)) tab = { kind: "saved", tag: null };
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => reload(false), 120);
+    searchTimer = setTimeout(() => loadItems(false), 120);
   }
 
   function onWheel(e: WheelEvent) {
@@ -1126,6 +1179,7 @@
       listen("clips-changed", () => reload()),
       listen<boolean>("paused-changed", (e) => (paused = e.payload)),
       listen("settings-changed", applySettings),
+      listen<[number, boolean]>("files-checked", (e) => (missing[e.payload[0]] = e.payload[1])),
       listen("panel-shown", async () => {
         now = Date.now();
         menu = null;
@@ -1356,6 +1410,7 @@
       selected={selectedSet.has(item.id)}
       focused={i === focusIdx}
       busy={busy[item.id]}
+      missing={missing[item.id]}
       order={selected.length > 1 && selectedSet.has(item.id) ? selected.indexOf(item.id) + 1 : null}
       dimmed={selected.length > 1 && !selectedSet.has(item.id)}
       onclick={(e) => clickCard(e, i)}
@@ -1366,7 +1421,7 @@
     />
   {/snippet}
 
-  <div class="list" class:paged bind:this={listEl} onwheel={onWheel} role="listbox" aria-multiselectable="true">
+  <div class="list" class:paged bind:this={listEl} onwheel={onWheel} onscroll={() => (scrollX = listEl.scrollLeft)} role="listbox" aria-multiselectable="true">
     {#if !items.length && !lead}
       <div class="emptylist">
         {#if query || kindFilter || sourceId || dateRange !== "all"}
@@ -1385,7 +1440,7 @@
           style:grid-template-columns="repeat({layout.cols}, minmax(0, 1fr))"
           style:grid-template-rows="repeat({layout.rows}, {CARD_H}px)"
         >
-          {#each page as cell (cell === -1 ? "new" : items[cell].id)}
+          {#each p >= drawFrom && p <= drawTo ? page : [] as cell (cell === -1 ? "new" : items[cell].id)}
             {#if cell === -1}
               {@render newCard()}
             {:else}
@@ -1403,7 +1458,11 @@
         {#if isDayStart(i)}
           <div class="daysep"><span>{dayLabel(item.used_at, now)}</span></div>
         {/if}
-        {@render card(i)}
+        {#if i >= drawFrom && i <= drawTo}
+          {@render card(i)}
+        {:else}
+          <div class="slot" data-index={i}></div>
+        {/if}
       {/each}
     {/if}
   </div>
@@ -1703,6 +1762,8 @@
     gap: 12px;
     scroll-snap-align: start;
   }
+  /* まだ描画していないカードの場所取り */
+  .slot { flex: 0 0 var(--card-w); }
   .cell { position: relative; min-width: 0; display: flex; }
   .cell > :global(.card) { flex: 1 1 auto; }
   .page > .newcard { height: 100%; }
