@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#e2e8f6"/></linearGradient>
+<linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#dfe5f3"/><stop offset="1" stop-color="#b9c4de"/></linearGradient>
+<linearGradient id="ring" gradientUnits="userSpaceOnUse" x1="310" y1="270" x2="700" y2="750"><stop offset="0" stop-color="#1fcbff"/><stop offset="1" stop-color="#4a3dff"/></linearGradient>
+<linearGradient id="dot" gradientUnits="userSpaceOnUse" x1="650" y1="250" x2="780" y2="400"><stop offset="0" stop-color="#ffb347"/><stop offset="1" stop-color="#ff4a6b"/></linearGradient>
+<linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="300" y1="220" x2="720" y2="800"><stop offset="0" stop-color="#fff" stop-opacity=".85"/><stop offset=".45" stop-color="#fff" stop-opacity=".1"/><stop offset="1" stop-color="#fff" stop-opacity=".5"/></linearGradient>
+<filter id="s" x="-40%" y="-40%" width="180%" height="180%"><feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#1a2a7a" flood-opacity=".28"/></filter>
+</defs>
+<rect x="88" y="88" width="848" height="848" rx="196" fill="url(#edge)"/><rect x="92" y="92" width="840" height="840" rx="192" fill="url(#bg)"/>
+<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><path d="M 713.9 549.5 A 212 212 0 1 1 533.5 310.1" fill="none" stroke-linecap="round" stroke="#fff" stroke-width="118"/><path d="M 713.9 549.5 A 212 212 0 1 1 533.5 310.1" fill="none" stroke-linecap="round" stroke="#000" stroke-width="109"/></mask>
+<path d="M 713.9 549.5 A 212 212 0 1 1 533.5 310.1" fill="none" stroke-linecap="round" stroke="url(#ring)" stroke-width="118" filter="url(#s)"/>
+<rect width="1024" height="1024" fill="url(#rim)" mask="url(#m)"/>
+<circle cx="702" cy="322" r="86" fill="url(#dot)" filter="url(#s)"/>
+<circle cx="702" cy="322" r="83" fill="none" stroke="url(#rim)" stroke-width="6"/>
+</svg>
