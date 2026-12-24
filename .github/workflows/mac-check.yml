@@ -1,0 +1,125 @@
+name: Mac check
+
+# PR での Mac のコンパイル確認。mac-arm.yml と mac-intel.yml から呼ばれる。
+#
+# Mac のランナーは混んでいると 10 分待ったり、15 分待っても取れずに失敗したりする。Apple Silicon と
+# Intel は順番待ちの列が別なので、両方に同時に頼み、先に終わった方が合否を「Mac の確認」として PR に付け、
+# もう片方を取り消す。GitHub では実行の中の 1 つのジョブだけは取り消せないので、ワークフローを分けている。
+# main での確認（キャッシュ作り）は build.yml の check がする
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      rival:
+        description: 結果が出たら取り消す、もう片方のワークフローのファイル名
+        type: string
+        required: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          needed=$(.github/scripts/needs-check.sh mac)
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    if: needs.plan.outputs.needed == 'true'
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # 書き込みできるトークンを、npm や cargo のビルドスクリプトから読める所に残さない
+          persist-credentials: false
+
+      # build.yml と同じ版を使う（rust-cache のキーにも入るので、違うと main のキャッシュが当たらない）
+      - name: Read the Rust version
+        run: |
+          v=$(sed -nE 's/^  RUST_TOOLCHAIN: "([^"]+)".*/\1/p' .github/workflows/build.yml)
+          [ -n "$v" ] || { echo "::error::build.yml から RUST_TOOLCHAIN を読めませんでした"; exit 1; }
+          echo "RUST_TOOLCHAIN=$v" >> "$GITHUB_ENV"
+
+      # どちらのランナーでも Apple Silicon 用のコードを確認する（どちらの結果でも意味が同じになるように）
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - name: Remove other Rust toolchains # 理由は build.yml の check のところ
+        run: |
+          for t in $(rustup toolchain list --quiet); do
+            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
+          done
+          rustup toolchain list
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: check
+          save-if: false # main のものを読むだけ
+
+      - run: npm ci
+
+      - name: Type check
+        id: types
+        run: npm run check
+
+      - name: Build frontend
+        id: front
+        run: npm run build
+
+      - name: Cargo check
+        id: cargo
+        working-directory: src-tauri
+        # Apple Silicon では --target を付けない（付けると出力先が変わり、main のキャッシュが使われない）
+        run: |
+          if [ "$(uname -m)" = arm64 ]; then
+            cargo check --locked
+          else
+            cargo check --locked --target aarch64-apple-darwin
+          fi
+
+      # 合否を付けるのは、コードの確認で結果が出たときだけ。準備の失敗（ダウンロードなど）なら、もう片方に任せる。
+      # フォークからの PR ではトークンが読み取り専用なので、何もせず両方とも最後まで動かす
+      - name: Report the result and cancel the other run
+        if: >-
+          !cancelled()
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && (success() || steps.types.outcome == 'failure' || steps.front.outcome == 'failure' || steps.cargo.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
+          RUNNER_LABEL: ${{ inputs.runner }}
+          RIVAL: ${{ inputs.rival }}
+        run: |
+          # ステータスを付けられなければここで止まり、もう片方は取り消さない
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+            -f state="$STATE" -f context="Mac の確認" \
+            -f description="$RUNNER_LABEL で確認" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # $ENV はシェルではなく jq の変数
+          # shellcheck disable=SC2016
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed" and (.path | startswith(".github/workflows/" + $ENV.RIVAL))) | .id' |
+          while read -r id; do
+            echo "$RIVAL の実行 $id を取り消します"
+            # その間に終わっていることもある
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" --silent || true
+          done
