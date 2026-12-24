@@ -14,8 +14,8 @@ name: build
 #     （ラベルがなくても、手でバージョン（tauri.conf.json）を上げてあればそのバージョンでリリースする）
 #   - check はコンパイル確認が PR で済んでいるので、main のキャッシュがない・古いとき
 #     （依存や Rust を変えたとき）だけコンパイルして main に保存する（PR は main のキャッシュしか使えないため）
-# - 毎週月曜・木曜（schedule）: 7 日使われないキャッシュは GitHub に消されるので、check とリリース用の
-#   キャッシュを読み込んで消えないようにする（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
+# - 毎日（schedule）: 7 日使われないキャッシュは GitHub に消されるので、5 日以上使っていないものがあれば、
+#   check とリリース用のキャッシュを読み込んで消えないようにする。なければ何もしない（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
 # - 手動（workflow_dispatch）: コンパイル確認だけ
 # ドキュメントだけの変更ではどれも動かない
 on:
@@ -34,12 +34,13 @@ on:
       - ".gitignore"
       - ".vscode/**"
   schedule:
-    # 週 1 回だとちょうど 7 日おきになり、定期実行が遅れると消される前に間に合わないことがあるので週 2 回
-    - cron: "0 0 * * 1,4" # 月曜・木曜 9:00（日本時間）
+    # 毎日確認するので、遅れたり失敗したりしても、消される前に次の日がある
+    - cron: "0 0 * * *" # 9:00（日本時間）
   workflow_dispatch:
 
 permissions:
   contents: write # タグと Release の作成に必要
+  actions: read # キャッシュを最後に使った日を調べる
   pull-requests: read # マージした PR のラベルと、PR で変わったファイルを調べる
   checks: read # PR の前のコミットでチェックが成功しているかを調べる
 
@@ -153,7 +154,23 @@ jobs:
               lint=$(.github/scripts/needs-check.sh lint)
               ;;
             push) check=cache ;;
-            schedule) check=touch touch=true ;;
+            schedule)
+              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" > caches.json
+              for prefix in v0-rust-check-Windows_NT-x64- v0-rust-check-intel-Darwin-x64- \
+                v0-rust-release-Windows_NT-x64- v0-rust-release-x86_64-apple-darwin-Darwin-x64-; do
+                days=$(jq -rs --arg p "$prefix" '
+                  [.[].actions_caches[] | select(.key | startswith($p))
+                    | .last_accessed_at | sub("\\.[0-9]+Z$"; "Z") | fromdate]
+                  | if length == 0 then "none" else ((now - max) / 86400 | floor) end' caches.json)
+                echo "$prefix 最後に使ってから: $days 日"
+                case "$prefix $days" in
+                  # check はキャッシュがなければ作る。リリース用は読み込むだけなので、なければ何もできない
+                  v0-rust-check-*" none") check=touch touch=true ;;
+                  *" none") ;;
+                  *) if [ "$days" -ge 5 ]; then check=touch touch=true; fi ;;
+                esac
+              done
+              ;;
             workflow_dispatch) check=full ;;
           esac
           echo "check=$check lint=$lint touch=$touch"
