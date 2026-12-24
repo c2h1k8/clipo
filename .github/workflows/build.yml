@@ -214,8 +214,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR の Mac は mac-arm.yml と mac-intel.yml が確認する。main では、その 2 つが読むキャッシュをここで作る
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest"]' || '["macos-latest", "macos-26-intel", "windows-latest"]') }}
+        # PR の Mac は mac-arm.yml と mac-intel.yml が確認する。main では、その 2 つが読むキャッシュをここで作る。
+        # Apple Silicon（macos-latest）の分は作らない。ランナーを取れずに 15 分で失敗することが多く、
+        # その間は次のリリースも始まらないため（PR ではキャッシュがなくても動く）
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest"]' || '["macos-26-intel", "windows-latest"]') }}
     runs-on: ${{ matrix.platform }}
     env:
       MODE: ${{ needs.prepare.outputs.check }}
@@ -395,8 +397,9 @@ jobs:
       fail-fast: true
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    # Mac のランナーは混んでいると長く待つか、15 分で失敗する。Apple Silicon と Intel は順番待ちの列が別なので分ける
-    runs-on: ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-26-intel' || 'macos-latest' }}
+    # Apple Silicon のランナー（macos-latest）は混んでいて、15 分待っても取れずに失敗することが多い。
+    # リリースが止まらないように、どちらも空きやすい Intel で同時にビルドする
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
         with:
