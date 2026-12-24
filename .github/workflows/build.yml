@@ -189,6 +189,9 @@ jobs:
           find_id() {
             for _ in 1 2 3 4 5 6; do
               id=$(gh release view "v$VERSION" --json databaseId -q .databaseId 2>/dev/null || true)
+              # 下書きのタグ名が untagged-... に変わっていると上では見つからないので、名前でも探す
+              [ -n "$id" ] || id=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+                --jq "[.[] | select(.draft and .name == \"Clipo v$VERSION\")][0].id // empty")
               [ -n "$id" ] && { echo "$id"; return; }
               sleep 5
             done
@@ -197,7 +200,9 @@ jobs:
           if [ -n "$id" ]; then
             # 前回失敗して残った下書きを使い回す（下書きは公開するまでタグが作られない）
             echo "既存の下書き Release ($id) を使います"
-            gh api -X PATCH "repos/${{ github.repository }}/releases/$id" -f target_commitish="${{ steps.v.outputs.sha }}" >/dev/null
+            # tag_name も必ず渡す。省くと下書きのタグ名が untagged-... に変わり、公開できなくなる
+            gh api -X PATCH "repos/${{ github.repository }}/releases/$id" \
+              -f tag_name="v$VERSION" -f target_commitish="${{ steps.v.outputs.sha }}" >/dev/null
           else
             gh release create "v$VERSION" --draft --title "Clipo v$VERSION" \
               --target "${{ steps.v.outputs.sha }}" --notes-file notes.md --generate-notes
@@ -642,14 +647,18 @@ jobs:
             --data-binary @latest.json \
             "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=latest.json" > /dev/null
 
+      # タグ名ではなく ID で扱う（下書きはタグ名で見つからないことがある）
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          tag="v${{ needs.prepare.outputs.version }}"
-          assets=$(gh release view "$tag" --repo "${{ github.repository }}" --json assets -q '.assets[].name')
+          assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets" --jq '.[].name')
           echo "$assets"
-          echo "$assets" | grep -q '\.dmg$' || { echo "::error::Mac の dmg が添付されていません"; exit 1; }
-          echo "$assets" | grep -q 'setup\.exe$' || { echo "::error::Windows の exe が添付されていません"; exit 1; }
-          echo "$assets" | grep -qx 'latest\.json' || { echo "::error::latest.json が添付されていません"; exit 1; }
-          gh release edit "$tag" --repo "${{ github.repository }}" --draft=false --latest
+          grep -q '\.dmg$' <<< "$assets" || { echo "::error::Mac の dmg が添付されていません"; exit 1; }
+          grep -q 'setup\.exe$' <<< "$assets" || { echo "::error::Windows の exe が添付されていません"; exit 1; }
+          grep -qx 'latest\.json' <<< "$assets" || { echo "::error::latest.json が添付されていません"; exit 1; }
+          gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" \
+            -f tag_name="v$VERSION" -F draft=false -f make_latest=true --jq .html_url
