@@ -10,6 +10,7 @@ on:
       - "LICENSE"
       - ".gitignore"
       - ".vscode/**"
+  workflow_dispatch: # build.yml の schedule が、キャッシュを残すために main で起動する
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

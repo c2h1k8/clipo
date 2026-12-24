@@ -30,7 +30,11 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          needed=$(.github/scripts/needs-check.sh mac)
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            needed=$(.github/scripts/needs-check.sh mac)
+          else
+            needed=true # main でキャッシュを残すための起動
+          fi
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
 
   check:
@@ -72,7 +76,7 @@ jobs:
         with:
           workspaces: src-tauri -> target
           shared-key: check-intel
-          save-if: false # main のものを読むだけ
+          save-if: ${{ github.ref == 'refs/heads/main' }} # PR では main のものを読むだけ
 
       - run: npm ci
 
