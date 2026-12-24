@@ -160,7 +160,6 @@ jobs:
             push) check=cache ;;
             schedule)
               gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" > caches.json
-              arm=""
               for prefix in v0-rust-check-Windows_NT-x64- v0-rust-check-intel-Darwin-x64- \
                 v0-rust-release-Windows_NT-x64- v0-rust-release-x86_64-apple-darwin-Darwin-x64- \
                 v0-rust-release-x86_64-apple-darwin-Darwin-arm64- v0-rust-check-intel-Darwin-arm64-; do
@@ -172,17 +171,14 @@ jobs:
                 # 5 日以上使っていないか、なければ動かす（なければ作る）
                 if [ "$days" != none ] && [ "$days" -lt 5 ]; then continue; fi
                 case "$prefix" in
-                  # Apple Silicon はランナーを取れずに失敗することが多いので、起動するのは 1 日に 1 つだけ
-                  *-Darwin-arm64-) [ -n "$arm" ] || arm=$prefix ;;
+                  # Apple Silicon はランナーを取れないことが多いので、この実行を巻き込まないよう別のワークフローで動かす
+                  v0-rust-release-*-Darwin-arm64-)
+                    gh workflow run release-mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$GITHUB_SHA" -f id=cache ;;
+                  v0-rust-check-*-Darwin-arm64-)
+                    gh workflow run mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main ;;
                   *) check=touch touch=true ;;
                 esac
               done
-              case "$arm" in
-                v0-rust-release-*)
-                  gh workflow run release-mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$GITHUB_SHA" -f id=cache ;;
-                v0-rust-check-*)
-                  gh workflow run mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main ;;
-              esac
               ;;
             workflow_dispatch) check=full ;;
           esac
