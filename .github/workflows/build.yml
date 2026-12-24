@@ -395,7 +395,8 @@ jobs:
       fail-fast: true
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    runs-on: macos-latest
+    # Mac のランナーは混んでいると長く待つか、15 分で失敗する。Apple Silicon と Intel は順番待ちの列が別なので分ける
+    runs-on: ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-26-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -446,7 +447,8 @@ jobs:
   bundle-mac:
     needs: [prepare, build-mac]
     if: needs.prepare.outputs.release == 'true'
-    runs-on: macos-latest
+    # コンパイルしないので、空きやすい Intel でよい（理由は build-mac のところ）
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
         with:
