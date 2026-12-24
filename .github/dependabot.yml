@@ -1,7 +1,11 @@
-# 固定している Rust より新しい版が出たら PR を作る。リリースのラベルは付かないので、マージしてもリリースはされない
+# 固定している Rust より新しい版が出たら PR を作る。確認に合格したら rust-update.yml がマージする。
+# リリースのラベルは付かないので、マージしてもリリースはされない
 version: 2
 updates:
   - package-ecosystem: rust-toolchain
     directory: /.github/rust
     schedule:
       interval: weekly
+    # 出たばかりの版に問題があったとき、修正版が出るのを待てるようにする
+    cooldown:
+      default-days: 7

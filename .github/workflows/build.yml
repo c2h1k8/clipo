@@ -16,7 +16,8 @@ name: build
 #     （依存や Rust を変えたとき）だけコンパイルして main に保存する（PR は main のキャッシュしか使えないため）
 # - 毎日（schedule）: 7 日使われないキャッシュは GitHub に消されるので、5 日以上使っていないものがあれば、
 #   check とリリース用のキャッシュを読み込んで消えないようにする。キャッシュがなければ、公開せずにビルドして作る（リリースは間が空くので、放っておくと毎回ゼロからビルドになる）
-# - 手動（workflow_dispatch）: コンパイル確認だけ
+# - 手動（workflow_dispatch）: コンパイル確認だけ。cache を付けると schedule と同じくキャッシュを読み込む・作る
+#   （rust-update.yml が Rust の版を上げたときに使う）
 # ドキュメントだけの変更ではどれも動かない
 on:
   push:
@@ -37,6 +38,11 @@ on:
     # 毎日確認するので、遅れたり失敗したりしても、消される前に次の日がある
     - cron: "0 0 * * *" # 9:00（日本時間）
   workflow_dispatch:
+    inputs:
+      cache:
+        description: キャッシュを読み込む（なければ作る）
+        type: boolean
+        default: false
 
 permissions:
   contents: write # タグと Release の作成に必要
@@ -183,7 +189,8 @@ jobs:
                 esac
               done
               ;;
-            workflow_dispatch) check=full ;;
+            workflow_dispatch)
+              if [ "${{ inputs.cache }}" = true ]; then check=touch touch=true; else check=full; fi ;;
           esac
           echo "check=$check lint=$lint touch=$touch"
           {
