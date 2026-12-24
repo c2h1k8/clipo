@@ -167,7 +167,7 @@ jobs:
         run: |
           cat > notes.md <<'EOF'
           ## ダウンロード
-          - **Mac**: `Clipo_*_universal.dmg`（Apple Silicon / Intel 両対応）
+          - **Mac**: `Clipo_*_x64.dmg`（Intel 用）
           - **Windows**: `Clipo_*_x64-setup.exe`
 
           ### 初回起動の注意
@@ -229,8 +229,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          # Intel の Mac でも Apple Silicon 用のコードを確認する（mac-check.yml と同じ）
-          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin' || '' }}
 
       # rust-cache のキーには入っている全ての Rust のバージョンが入る。ランナーに最初から入っている
       # stable が更新されるとキーが変わってキャッシュが一つも当たらなくなるので、固定した版だけにする
@@ -249,7 +247,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          shared-key: check
+          shared-key: ${{ matrix.platform == 'macos-26-intel' && 'check-intel' || 'check' }} # Mac は mac-check.yml と揃える
           lookup-only: true
           save-if: false
 
@@ -275,7 +273,7 @@ jobs:
         if: steps.need.outputs.compile == 'true' || env.MODE == 'touch'
         with:
           workspaces: src-tauri -> target
-          shared-key: check
+          shared-key: ${{ matrix.platform == 'macos-26-intel' && 'check-intel' || 'check' }} # Mac は mac-check.yml と揃える
           # PR では読むだけ（PR ごとに数百 MB のキャッシュが増えるのを防ぐ）
           save-if: ${{ github.ref == 'refs/heads/main' && steps.need.outputs.compile == 'true' }}
 
@@ -294,7 +292,7 @@ jobs:
       - name: Cargo check
         if: steps.need.outputs.compile == 'true'
         working-directory: src-tauri
-        run: cargo check --locked ${{ matrix.platform == 'macos-26-intel' && '--target aarch64-apple-darwin' || '' }}
+        run: cargo check --locked
 
   # ワークフローの書き方の確認（.github/ を変えた PR だけ）
   lint:
@@ -388,18 +386,17 @@ jobs:
           upload "$exe" "$(basename "$exe")"
           upload "$exe.sig" "$(basename "$exe").sig"
 
-  # リリース用（Mac）その1: Apple Silicon 用と Intel 用の実行ファイルを別々のジョブで同時にビルドする
-  # （tauri build --target universal-apple-darwin だと 2 つを順番にビルドするので倍かかる）
+  # リリース用（Mac）: Intel 用の実行ファイルをビルドし、署名して dmg を作り、下書き Release に添付
+  # schedule（touch）ではキャッシュを読み込むところまで
+  # Apple Silicon 用は作っていない（使う Mac が Intel だけのため）。必要になったら aarch64-apple-darwin でも
+  # ビルドし、lipo で 1 つにまとめてからバンドルする
   build-mac:
     needs: prepare
     if: needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true'
-    strategy:
-      fail-fast: true
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    # Apple Silicon のランナー（macos-latest）は混んでいて、15 分待っても取れずに失敗することが多い。
-    # リリースが止まらないように、どちらも空きやすい Intel で同時にビルドする
+    # Apple Silicon のランナー（macos-latest）は混んでいて、15 分待っても取れずに失敗することが多いので使わない
     runs-on: macos-26-intel
+    env:
+      TARGET: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v5
         with:
@@ -413,7 +410,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
 
       - name: Remove other Rust toolchains # 理由は check のところ
         shell: bash
@@ -426,67 +423,23 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          # 2 つのジョブは同じ OS なので、ターゲットで分けないとキャッシュが取り合いになる
-          shared-key: release-${{ matrix.target }}
+          shared-key: release-${{ env.TARGET }}
           save-if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.release == 'true' }}
 
       - run: npm ci
         if: needs.prepare.outputs.release == 'true'
 
-      # フロントのビルド（beforeBuildCommand）も含む。バンドル（.app / dmg 作成）は bundle-mac でまとめてやる
+      # フロントのビルド（beforeBuildCommand）も含む。バンドル（.app / dmg 作成）は証明書を入れてから下でやる
       - name: Build binary
         if: needs.prepare.outputs.release == 'true'
-        run: npm run tauri -- build --target ${{ matrix.target }} --no-bundle --ci
-
-      - uses: actions/upload-artifact@v4
-        if: needs.prepare.outputs.release == 'true'
-        with:
-          name: clipo-${{ matrix.target }}
-          path: src-tauri/target/${{ matrix.target }}/release/clipo
-          if-no-files-found: error
-          retention-days: 1
-
-  # リリース用（Mac）その2: 2 つの実行ファイルを lipo で 1 つ（両対応）にまとめ、dmg を作って添付
-  bundle-mac:
-    needs: [prepare, build-mac]
-    if: needs.prepare.outputs.release == 'true'
-    # コンパイルしないので、空きやすい Intel でよい（理由は build-mac のところ）
-    runs-on: macos-26-intel
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-
-      # tauri bundle はビルドしないが、cargo metadata で target フォルダの場所を調べるので Rust は要る
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - run: npm ci
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: clipo-*
-          path: bins
-
-      - name: Combine into a universal binary
-        run: |
-          out=src-tauri/target/universal-apple-darwin/release
-          mkdir -p "$out"
-          lipo -create bins/clipo-aarch64-apple-darwin/clipo bins/clipo-x86_64-apple-darwin/clipo -output "$out/clipo"
-          chmod +x "$out/clipo"
-          lipo -info "$out/clipo"
+        run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
 
       # 自己署名の証明書で署名する。毎回同じ証明書で署名すると、macOS がバージョンが変わっても
       # 同じアプリと見なすので、アクセシビリティ・画面収録の許可が外れない（ad-hoc 署名だと毎回外れる）。
       # 信頼されていない証明書は find-identity -v に出ないため、tauri の APPLE_CERTIFICATE は使えない。
       # 自分でキーチェーンに入れて検索リストに足し、APPLE_SIGNING_IDENTITY の名前で codesign させる
       - name: Import signing certificate
+        if: needs.prepare.outputs.release == 'true'
         env:
           APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
@@ -510,21 +463,24 @@ jobs:
           security find-identity -p codesigning "$kc"
 
       - name: Bundle app and dmg
+        if: needs.prepare.outputs.release == 'true'
         env:
           APPLE_SIGNING_IDENTITY: Clipo Self-Signed
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri -- bundle --target universal-apple-darwin --bundles app,dmg --config src-tauri/release.conf.json --ci
+        run: npm run tauri -- bundle --target "$TARGET" --bundles app,dmg --config src-tauri/release.conf.json --ci
 
       # ad-hoc 署名に戻っていたら許可が毎回外れるので、ここで止める
       - name: Verify signature
+        if: needs.prepare.outputs.release == 'true'
         run: |
-          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/Clipo.app
+          app="src-tauri/target/$TARGET/release/bundle/macos/Clipo.app"
           codesign --verify --deep --strict "$app"
           codesign -dr - "$app" 2>&1 | tee /dev/stderr | grep -q 'certificate leaf' \
             || { echo "::error::自己署名の証明書で署名されていません"; exit 1; }
 
       - name: Upload to the draft release
+        if: needs.prepare.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
@@ -550,16 +506,16 @@ jobs:
               "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$2" > /dev/null
             echo "$2 を添付しました"
           }
-          bundle=src-tauri/target/universal-apple-darwin/release/bundle
-          dmg=$(ls $bundle/dmg/*.dmg)
+          bundle="src-tauri/target/$TARGET/release/bundle"
+          dmg=$(ls "$bundle"/dmg/*.dmg)
           upload "$dmg" "$(basename "$dmg")"
           # アプリ内アップデート用
-          tgz="Clipo_${VERSION}_universal.app.tar.gz"
+          tgz="Clipo_${VERSION}_x64.app.tar.gz"
           upload "$bundle/macos/Clipo.app.tar.gz" "$tgz"
           upload "$bundle/macos/Clipo.app.tar.gz.sig" "$tgz.sig"
 
   publish:
-    needs: [prepare, build-windows, bundle-mac]
+    needs: [prepare, build-windows, build-mac]
     if: needs.prepare.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -578,7 +534,7 @@ jobs:
             [ -n "$id" ] || { echo "::error::$1.sig がありません" >&2; exit 1; }
             gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id"
           }
-          mac="Clipo_${VERSION}_universal.app.tar.gz"
+          mac="Clipo_${VERSION}_x64.app.tar.gz"
           win=$(echo "$assets" | jq -r '.[] | select(.name | endswith("-setup.exe")) | .name')
           [ -n "$win" ] || { echo "::error::Windows の setup.exe がありません"; exit 1; }
           mac_sig=$(sig_of "$mac")
@@ -588,7 +544,6 @@ jobs:
             --arg mu "$url/$mac" --arg ms "$mac_sig" --arg wu "$url/$win" --arg ws "$win_sig" '{
               version: $v, pub_date: $d, notes: "",
               platforms: {
-                "darwin-aarch64": {url: $mu, signature: $ms},
                 "darwin-x86_64": {url: $mu, signature: $ms},
                 "windows-x86_64": {url: $wu, signature: $ws}
               }

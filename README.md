@@ -6,7 +6,7 @@
 
 [Releases](../../releases/latest) から入手できます。
 
-- **Mac**: `Clipo_*_universal.dmg`（Apple Silicon / Intel 両対応）
+- **Mac**: `Clipo_*_x64.dmg`（Intel 用）
 - **Windows**: `Clipo_*_x64-setup.exe`
 
 > Apple / Microsoft の有料の署名をしていないため、最初の 1 回だけ警告が出ます。

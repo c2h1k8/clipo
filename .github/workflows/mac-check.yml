@@ -50,11 +50,11 @@ jobs:
           [ -n "$v" ] || { echo "::error::build.yml から RUST_TOOLCHAIN を読めませんでした"; exit 1; }
           echo "RUST_TOOLCHAIN=$v" >> "$GITHUB_ENV"
 
-      # どちらのランナーでも Apple Silicon 用のコードを確認する（どちらの結果でも意味が同じになるように）
+      # どちらのランナーでも、配布している Intel 用のコードを確認する（どちらの結果でも意味が同じになるように）
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: aarch64-apple-darwin
+          targets: x86_64-apple-darwin
 
       - name: Remove other Rust toolchains # 理由は build.yml の check のところ
         run: |
@@ -71,7 +71,7 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          shared-key: check
+          shared-key: check-intel
           save-if: false # main のものを読むだけ
 
       - run: npm ci
@@ -87,12 +87,12 @@ jobs:
       - name: Cargo check
         id: cargo
         working-directory: src-tauri
-        # Apple Silicon では --target を付けない（付けると出力先が変わり、main のキャッシュが使われない）
+        # Intel では --target を付けない（付けると出力先が変わり、main のキャッシュが使われない）
         run: |
-          if [ "$(uname -m)" = arm64 ]; then
+          if [ "$(uname -m)" = x86_64 ]; then
             cargo check --locked
           else
-            cargo check --locked --target aarch64-apple-darwin
+            cargo check --locked --target x86_64-apple-darwin
           fi
 
       # 合否を付けるのは、コードの確認で結果が出たときだけ。準備の失敗（ダウンロードなど）なら、もう片方に任せる。
