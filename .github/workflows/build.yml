@@ -461,11 +461,25 @@ jobs:
       && (needs.build-mac-arm.result == 'success' || needs.build-mac-arm.result == 'skipped')
       && (needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true')
     runs-on: macos-26-intel # 理由は build-mac-arm のところ
+    permissions:
+      contents: write
+      actions: write # Apple Silicon 側のビルドの起動・取り込み・取り消し
     env:
       TARGET: x86_64-apple-darwin
+      RACE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
       # dmg などを作る対象
       BUNDLE_TARGET: ${{ needs.prepare.outputs.apple_silicon == 'true' && 'universal-apple-darwin' || 'x86_64-apple-darwin' }}
     steps:
+      # 同じ Intel 用のビルドを Apple Silicon のランナーにも頼み、先にできた方を使う（下の Build binary）。
+      # 頼めなくても、ここでビルドするのでリリースはできる
+      - name: Start the same build on Apple Silicon
+        if: needs.prepare.outputs.release == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: gh workflow run release-mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$SHA" -f id="$RACE_ID"
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare.outputs.sha }}
@@ -489,6 +503,7 @@ jobs:
           rustup toolchain list
 
       - uses: swatinem/rust-cache@v2
+        id: cache
         with:
           workspaces: src-tauri -> target
           shared-key: release-${{ env.TARGET }}
@@ -500,7 +515,10 @@ jobs:
       # フロントのビルド（beforeBuildCommand）も含む。バンドル（.app / dmg 作成）は証明書を入れてから下でやる
       - name: Build binary
         if: needs.prepare.outputs.release == 'true'
-        run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: .github/scripts/race-mac-build.sh
 
       - uses: actions/download-artifact@v4
         if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.apple_silicon == 'true'

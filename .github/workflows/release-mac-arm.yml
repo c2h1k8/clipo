@@ -1,0 +1,73 @@
+name: Release build (Apple Silicon)
+
+# リリースのとき、build.yml の build-mac が起動する。Intel 用の実行ファイルを Apple Silicon のランナーでも
+# ビルドし、先にできた方を build-mac が使う（.github/scripts/race-mac-build.sh）。
+# Apple Silicon の方が速いが、混んでいてランナーを取れないことが多い。別のワークフローにしてあるので、
+# 取れなくても失敗してもリリースには影響しない。署名・dmg 作成・アップロードは build-mac だけがする
+run-name: Release build (Apple Silicon) ${{ inputs.id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: ビルドするコミット
+        required: true
+      id:
+        description: 呼び出した実行の目印（この実行を見つけるのに使う）
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      TARGET: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha }}
+
+      # build.yml と同じ版を使う（rust-cache のキーにも入る）
+      - name: Read the Rust version
+        run: |
+          v=$(sed -nE 's/^  RUST_TOOLCHAIN: "([^"]+)".*/\1/p' .github/workflows/build.yml)
+          [ -n "$v" ] || { echo "::error::build.yml から RUST_TOOLCHAIN を読めませんでした"; exit 1; }
+          echo "RUST_TOOLCHAIN=$v" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.TARGET }}
+
+      - name: Remove other Rust toolchains # 理由は build.yml の check のところ
+        run: |
+          for t in $(rustup toolchain list --quiet); do
+            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
+          done
+          rustup toolchain list
+
+      # キーには CPU の種類も入るので、Intel のランナーのキャッシュとは別になる
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: release-${{ env.TARGET }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: npm ci
+
+      - name: Build binary
+        run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipo-x86_64
+          path: src-tauri/target/x86_64-apple-darwin/release/clipo
+          if-no-files-found: error
+          retention-days: 1
