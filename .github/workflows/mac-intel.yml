@@ -1,0 +1,29 @@
+name: Mac (Intel)
+
+# PR での Mac のコンパイル確認（Intel のランナー）。mac-arm.yml と同時に動き、先に終わった方が
+# もう片方を取り消す。くわしくは mac-check.yml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".vscode/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read # PR で変わったファイルを調べる
+  statuses: write # 「Mac の確認」を付ける
+  actions: write # もう片方を取り消す
+
+jobs:
+  mac:
+    uses: ./.github/workflows/mac-check.yml
+    with:
+      runner: macos-26-intel
+      rival: mac-arm.yml
