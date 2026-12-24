@@ -44,6 +44,10 @@ permissions:
   checks: read # PR の前のコミットでチェックが成功しているかを調べる
 
 env:
+  # Apple Silicon 用も作るか。いまは使う Mac が Intel だけなので作らない（build-mac-arm を飛ばす）。
+  # "true" にすると、両対応（universal）の dmg とアップデート用ファイルを作る。
+  # そのときは README とリリースノートの Mac の説明（_x64.dmg）も直す
+  APPLE_SILICON: "false"
   # Rust のバージョンを固定する。stable のままだと新しい Rust が出るたびに
   # rust-cache のキーが変わり、リリース用キャッシュが一度も当たらなくなる（リリースは間隔が空くため）。
   # 上げるときはここを書き換える（その次のビルドだけキャッシュなしになる）
@@ -61,6 +65,7 @@ jobs:
       release: ${{ steps.v.outputs.release }}
       sha: ${{ steps.v.outputs.sha }}
       release_id: ${{ steps.draft.outputs.id }}
+      apple_silicon: ${{ env.APPLE_SILICON }} # ジョブの if では env を読めないので、ここから渡す
       # check の動かし方: full（必ずコンパイル）/ cache（main のキャッシュが古いときだけ）/ touch（キャッシュを読むだけ）/ 空（動かさない）
       check: ${{ steps.plan.outputs.check }}
       lint: ${{ steps.plan.outputs.lint }}
@@ -386,17 +391,75 @@ jobs:
           upload "$exe" "$(basename "$exe")"
           upload "$exe.sig" "$(basename "$exe").sig"
 
-  # リリース用（Mac）: Intel 用の実行ファイルをビルドし、署名して dmg を作り、下書き Release に添付
-  # schedule（touch）ではキャッシュを読み込むところまで
-  # Apple Silicon 用は作っていない（使う Mac が Intel だけのため）。必要になったら aarch64-apple-darwin でも
-  # ビルドし、lipo で 1 つにまとめてからバンドルする
-  build-mac:
+  # リリース用（Mac の Apple Silicon 用）: 実行ファイルだけをビルドして build-mac に渡す。
+  # APPLE_SILICON が "false" のあいだは飛ばす
+  build-mac-arm:
     needs: prepare
-    if: needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true'
+    if: needs.prepare.outputs.apple_silicon == 'true' && (needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true')
     # Apple Silicon のランナー（macos-latest）は混んでいて、15 分待っても取れずに失敗することが多いので使わない
     runs-on: macos-26-intel
     env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.TARGET }}
+
+      - name: Remove other Rust toolchains # 理由は check のところ
+        shell: bash
+        run: |
+          for t in $(rustup toolchain list --quiet); do
+            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
+          done
+          rustup toolchain list
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: release-${{ env.TARGET }}
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.prepare.outputs.release == 'true' }}
+
+      - run: npm ci
+        if: needs.prepare.outputs.release == 'true'
+
+      # フロントのビルド（beforeBuildCommand）も含む。バンドル（.app / dmg 作成）は build-mac でやる
+      - name: Build binary
+        if: needs.prepare.outputs.release == 'true'
+        run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
+
+      - uses: actions/upload-artifact@v4
+        if: needs.prepare.outputs.release == 'true'
+        with:
+          name: clipo-arm
+          path: src-tauri/target/aarch64-apple-darwin/release/clipo
+          if-no-files-found: error
+          retention-days: 1
+
+  # リリース用（Mac）: Intel 用の実行ファイルをビルドし、署名して dmg を作り、下書き Release に添付。
+  # Apple Silicon 用もあるとき（APPLE_SILICON が "true"）は、1 つ（両対応）にまとめてから署名する。
+  # schedule（touch）ではキャッシュを読み込むところまで
+  build-mac:
+    needs: [prepare, build-mac-arm]
+    # build-mac-arm は飛ばされていてもよいが、失敗していたら動かさない
+    if: >-
+      !cancelled() && needs.prepare.result == 'success'
+      && (needs.build-mac-arm.result == 'success' || needs.build-mac-arm.result == 'skipped')
+      && (needs.prepare.outputs.release == 'true' || needs.prepare.outputs.touch == 'true')
+    runs-on: macos-26-intel # 理由は build-mac-arm のところ
+    env:
       TARGET: x86_64-apple-darwin
+      # dmg などを作る対象
+      BUNDLE_TARGET: ${{ needs.prepare.outputs.apple_silicon == 'true' && 'universal-apple-darwin' || 'x86_64-apple-darwin' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -434,6 +497,21 @@ jobs:
         if: needs.prepare.outputs.release == 'true'
         run: npm run tauri -- build --target "$TARGET" --no-bundle --ci
 
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.apple_silicon == 'true'
+        with:
+          name: clipo-arm
+          path: arm
+
+      - name: Combine into a universal binary
+        if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.apple_silicon == 'true'
+        run: |
+          out="src-tauri/target/$BUNDLE_TARGET/release"
+          mkdir -p "$out"
+          lipo -create arm/clipo "src-tauri/target/$TARGET/release/clipo" -output "$out/clipo"
+          chmod +x "$out/clipo"
+          lipo -info "$out/clipo"
+
       # 自己署名の証明書で署名する。毎回同じ証明書で署名すると、macOS がバージョンが変わっても
       # 同じアプリと見なすので、アクセシビリティ・画面収録の許可が外れない（ad-hoc 署名だと毎回外れる）。
       # 信頼されていない証明書は find-identity -v に出ないため、tauri の APPLE_CERTIFICATE は使えない。
@@ -468,13 +546,13 @@ jobs:
           APPLE_SIGNING_IDENTITY: Clipo Self-Signed
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri -- bundle --target "$TARGET" --bundles app,dmg --config src-tauri/release.conf.json --ci
+        run: npm run tauri -- bundle --target "$BUNDLE_TARGET" --bundles app,dmg --config src-tauri/release.conf.json --ci
 
       # ad-hoc 署名に戻っていたら許可が毎回外れるので、ここで止める
       - name: Verify signature
         if: needs.prepare.outputs.release == 'true'
         run: |
-          app="src-tauri/target/$TARGET/release/bundle/macos/Clipo.app"
+          app="src-tauri/target/$BUNDLE_TARGET/release/bundle/macos/Clipo.app"
           codesign --verify --deep --strict "$app"
           codesign -dr - "$app" 2>&1 | tee /dev/stderr | grep -q 'certificate leaf' \
             || { echo "::error::自己署名の証明書で署名されていません"; exit 1; }
@@ -506,17 +584,21 @@ jobs:
               "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$2" > /dev/null
             echo "$2 を添付しました"
           }
-          bundle="src-tauri/target/$TARGET/release/bundle"
+          bundle="src-tauri/target/$BUNDLE_TARGET/release/bundle"
           dmg=$(ls "$bundle"/dmg/*.dmg)
           upload "$dmg" "$(basename "$dmg")"
           # アプリ内アップデート用
-          tgz="Clipo_${VERSION}_x64.app.tar.gz"
+          if [ "$BUNDLE_TARGET" = universal-apple-darwin ]; then arch=universal; else arch=x64; fi
+          tgz="Clipo_${VERSION}_$arch.app.tar.gz"
           upload "$bundle/macos/Clipo.app.tar.gz" "$tgz"
           upload "$bundle/macos/Clipo.app.tar.gz.sig" "$tgz.sig"
 
   publish:
     needs: [prepare, build-windows, build-mac]
-    if: needs.prepare.outputs.release == 'true'
+    # build-mac-arm が飛ばされていると、書かなければ publish も飛ばされるので、結果を見て決める
+    if: >-
+      !cancelled() && needs.prepare.outputs.release == 'true'
+      && needs.build-windows.result == 'success' && needs.build-mac.result == 'success'
     runs-on: ubuntu-latest
     steps:
       # アプリ内アップデートが見に行く latest.json（.../releases/latest/download/latest.json）を作って添付する
@@ -534,19 +616,20 @@ jobs:
             [ -n "$id" ] || { echo "::error::$1.sig がありません" >&2; exit 1; }
             gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id"
           }
-          mac="Clipo_${VERSION}_x64.app.tar.gz"
+          if [ "$APPLE_SILICON" = true ]; then arch=universal; else arch=x64; fi
+          mac="Clipo_${VERSION}_$arch.app.tar.gz"
           win=$(echo "$assets" | jq -r '.[] | select(.name | endswith("-setup.exe")) | .name')
           [ -n "$win" ] || { echo "::error::Windows の setup.exe がありません"; exit 1; }
           mac_sig=$(sig_of "$mac")
           win_sig=$(sig_of "$win")
           url="https://github.com/$REPO/releases/download/v$VERSION"
           jq -n --arg v "$VERSION" --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg mu "$url/$mac" --arg ms "$mac_sig" --arg wu "$url/$win" --arg ws "$win_sig" '{
+            --argjson arm "$APPLE_SILICON" --arg mu "$url/$mac" --arg ms "$mac_sig" --arg wu "$url/$win" --arg ws "$win_sig" '{
               version: $v, pub_date: $d, notes: "",
-              platforms: {
+              platforms: ({
                 "darwin-x86_64": {url: $mu, signature: $ms},
                 "windows-x86_64": {url: $wu, signature: $ws}
-              }
+              } + if $arm then {"darwin-aarch64": {url: $mu, signature: $ms}} else {} end)
             }' > latest.json
           cat latest.json
           old=$(asset_id latest.json)
