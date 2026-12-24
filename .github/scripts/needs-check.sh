@@ -9,7 +9,7 @@ kind=$1
 repo=$GITHUB_REPOSITORY
 log() { echo "$kind: $*" >&2; }
 
-files_re='^(src/|src-tauri/|static/|package(-lock)?\.json$|(svelte|vite)\.config\.js$|tsconfig\.json$|\.github/(scripts/|workflows/(build|mac-[a-z]+)\.yml$))'
+files_re='^(src/|src-tauri/|static/|package(-lock)?\.json$|(svelte|vite)\.config\.js$|tsconfig\.json$|\.github/(scripts/|rust/|actions/|workflows/(build|mac-[a-z]+)\.yml$))'
 [ "$kind" = lint ] && files_re='^\.github/'
 
 passed() { # <コミット> でこの確認が成功しているか

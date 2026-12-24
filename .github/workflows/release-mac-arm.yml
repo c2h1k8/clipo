@@ -30,29 +30,14 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
 
-      # build.yml と同じ版を使う（rust-cache のキーにも入る）
-      - name: Read the Rust version
-        run: |
-          v=$(sed -nE 's/^  RUST_TOOLCHAIN: "([^"]+)".*/\1/p' .github/workflows/build.yml)
-          [ -n "$v" ] || { echo "::error::build.yml から RUST_TOOLCHAIN を読めませんでした"; exit 1; }
-          echo "RUST_TOOLCHAIN=$v" >> "$GITHUB_ENV"
-
       - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.TARGET }}
-
-      - name: Remove other Rust toolchains # 理由は build.yml の check のところ
-        run: |
-          for t in $(rustup toolchain list --quiet); do
-            case "$t" in "$RUST_TOOLCHAIN"-*) ;; *) rustup toolchain uninstall "$t" ;; esac
-          done
-          rustup toolchain list
 
       # キーには CPU の種類も入るので、Intel のランナーのキャッシュとは別になる
       - uses: swatinem/rust-cache@v2

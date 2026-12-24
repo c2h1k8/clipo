@@ -1,0 +1,36 @@
+name: Rust update
+
+# Dependabot が Rust の版を上げる PR を、確認に合格していたらマージする（毎日）。
+# 版が変わると今までのキャッシュは使えなくなるので、マージしたらすべて作り直す。GITHUB_TOKEN でのマージは
+# main への push で動くワークフローを起動しないので、ここから起動する
+on:
+  schedule:
+    - cron: "30 23 * * *" # 8:30（日本時間）
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+  contents: write
+  pull-requests: write
+  statuses: read
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Merge the Rust update
+        id: rust
+        run: |
+          merged=$(.github/scripts/merge-rust-update.sh)
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+      - name: Rebuild the caches
+        if: steps.rust.outputs.merged == 'true'
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref main -f cache=true
+          gh workflow run mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main
+          gh workflow run release-mac-arm.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$sha" -f id=cache
